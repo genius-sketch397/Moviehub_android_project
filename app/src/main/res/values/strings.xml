@@ -36,13 +36,24 @@
     <string name="videos_found">Download (%1$d)</string>
     <string name="videos_title">Videos found on this page</string>
     <string name="stream_label">Stream</string>
+    <string name="stream_live">Live</string>
+    <string name="stream_protected">Protected</string>
+    <string name="stream_live_cannot">This is a live stream, which cannot be saved.</string>
+    <string name="quality_title">Choose quality</string>
+    <string name="quality_best">Best available (%1$dp)</string>
     <string name="hls_starting">Starting...</string>
-    <string name="hls_started">Saving stream. You can follow it in the notification.</string>
-    <string name="hls_busy">A stream download is already running</string>
+    <string name="hls_started">Saving stream. Follow it under Downloads in the menu.</string>
+    <string name="hls_busy">A stream is already being saved. Open Downloads to see it or cancel it.</string>
     <string name="hls_done">Saved: %1$s</string>
     <string name="hls_failed">Could not save this stream</string>
     <string name="hls_failed_why">Could not save this stream: %1$s</string>
+    <string name="dl_failed_title">Download failed</string>
+    <string name="dl_failed_hint">Some sites only allow downloads from a full browser. Open this page in your browser and download there.</string>
     <string name="hls_active_title">Saving stream: %1$s</string>
     <string name="hls_last_title">Last stream download</string>
+    <string name="send_to_1dm">Send to 1DM+</string>
+    <string name="dm_not_installed">1DM+ is not installed.</string>
+    <string name="dl_failed_hint_1dm">You can send this link to 1DM+, or open the page in your browser.</string>
+    <string name="videos_hint">Long-press a video to send it to 1DM+</string>
     <string name="dismiss">Dismiss</string>
 </resources>
