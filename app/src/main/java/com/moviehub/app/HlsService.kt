@@ -2,6 +2,7 @@ package com.moviehub.app
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -14,97 +15,137 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
-/** Runs a clear HLS VOD download in the foreground with live progress. */
+/**
+ * Stream downloads run on their own thread (started in [start]), so they never depend on this
+ * service. The service only keeps the app alive in the background and shows the notification.
+ */
 class HlsService : Service() {
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val url = intent?.getStringExtra(EXTRA_URL)
-        val referer = intent?.getStringExtra(EXTRA_REFERER)
-        val ua = intent?.getStringExtra(EXTRA_UA)
         val name = intent?.getStringExtra(EXTRA_NAME) ?: "video"
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.createNotificationChannel(NotificationChannel(CHANNEL, getString(R.string.app_name), NotificationManager.IMPORTANCE_LOW))
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL, getString(R.string.app_name), NotificationManager.IMPORTANCE_LOW)
+        )
         val builder = NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle(name).setContentText(getString(R.string.hls_starting))
-            .setOngoing(true).setOnlyAlertOnce(true).setProgress(0, 0, true)
-
-        if (Build.VERSION.SDK_INT >= 29)
+            .setContentTitle(name)
+            .setContentText(getString(R.string.hls_starting))
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setProgress(0, 0, true)
+        if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTIF_ID, builder.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        else startForeground(NOTIF_ID, builder.build())
-
-        if (url.isNullOrBlank()) {
-            HlsState.finish(getString(R.string.hls_failed))
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf(startId)
-            return START_NOT_STICKY
+        } else {
+            startForeground(NOTIF_ID, builder.build())
         }
 
-        Thread {
-            val result = try {
-                HlsState.phase = "Reading playlist"
-                HlsState.beat()
-                manager.notify(NOTIF_ID, builder.setContentText("Reading playlist...").build())
-                val file = Hls.download(applicationContext, url, referer, ua, name) { done, total ->
-                    HlsState.phase = "Downloading"
-                    HlsState.done = done
-                    HlsState.total = total
-                    HlsState.beat()
-                    builder.setProgress(total, done, false).setContentText("$done / $total segments")
-                    manager.notify(NOTIF_ID, builder.build())
+        val service = this
+        val handler = Handler(Looper.getMainLooper())
+        handler.post(object : Runnable {
+            override fun run() {
+                if (HlsState.active) {
+                    val total = HlsState.total
+                    if (total > 0) {
+                        builder.setProgress(total, HlsState.done, false)
+                            .setContentText(HlsState.phase + ": " + HlsState.done + " / " + total)
+                    } else {
+                        builder.setProgress(0, 0, true).setContentText(HlsState.phase)
+                    }
+                    nm.notify(NOTIF_ID, builder.build())
+                    handler.postDelayed(this, 1000L)
+                } else {
+                    stopForeground(Service.STOP_FOREGROUND_DETACH)
+                    val done = NotificationCompat.Builder(service, CHANNEL)
+                        .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                        .setContentTitle(name)
+                        .setContentText(HlsState.lastMessage)
+                        .setAutoCancel(true)
+                    val failed = HlsState.failedUrl
+                    if (failed != null) {
+                        val intent = ExternalDownloader.intentFor(failed, HlsState.failedReferer, HlsState.failedUa)
+                            .firstOrNull { it.resolveActivity(service.packageManager) != null }
+                            ?: ExternalDownloader.intentFor(failed, HlsState.failedReferer, HlsState.failedUa).first()
+                        done.addAction(
+                            0, getString(R.string.send_to_1dm),
+                            PendingIntent.getActivity(service, 1, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                        )
+                    }
+                    nm.notify(NOTIF_ID, done.build())
+                    stopSelf()
                 }
-                getString(R.string.hls_done, file.name)
-            } catch (e: Hls.Unsupported) {
-                e.message ?: getString(R.string.hls_failed)
-            } catch (e: Throwable) {
-                getString(R.string.hls_failed_why, e.message ?: e.javaClass.simpleName)
             }
-
-            HlsState.finish(result)
-            stopForeground(STOP_FOREGROUND_DETACH)
-            manager.notify(NOTIF_ID, NotificationCompat.Builder(this, CHANNEL)
-                .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setContentTitle(name).setContentText(result).setAutoCancel(true).build())
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(applicationContext, result, Toast.LENGTH_LONG).show()
-            }
-            stopSelf(startId)
-        }.start()
+        })
         return START_NOT_STICKY
     }
 
     companion object {
-        private const val CHANNEL = "moviehub_streams"
+        private const val CHANNEL = "streams"
         private const val NOTIF_ID = 4242
-        private const val EXTRA_URL = "url"
-        private const val EXTRA_REFERER = "referer"
-        private const val EXTRA_UA = "ua"
         private const val EXTRA_NAME = "name"
-        @Volatile private var starting = false
 
-        @Synchronized
-        fun start(ctx: Context, url: String, referer: String?, ua: String?, name: String) {
-            val stale = HlsState.active && System.currentTimeMillis() - HlsState.lastBeat > 90_000L
-            if ((HlsState.active && !stale) || starting) {
-                Toast.makeText(ctx, R.string.hls_busy, Toast.LENGTH_LONG).show()
+        /** Set by the browser while it is on screen: (message, stream url, referer, user agent). */
+        @Volatile
+        var failureListener: ((String, String, String?, String?) -> Unit)? = null
+
+        private fun markFailed(url: String, referer: String?, ua: String?) {
+            HlsState.failedUrl = url
+            HlsState.failedReferer = referer
+            HlsState.failedUa = ua
+        }
+
+        fun start(
+            ctx: Context,
+            url: String,
+            referer: String?,
+            ua: String?,
+            name: String,
+            maxHeight: Int = Int.MAX_VALUE
+        ) {
+            val app = ctx.applicationContext
+            val busy = HlsState.active && System.currentTimeMillis() - HlsState.lastBeat < 90_000L
+            if (busy) {
+                Toast.makeText(app, R.string.hls_busy, Toast.LENGTH_LONG).show()
                 return
             }
-            if (stale) HlsState.finish("Previous stream task stopped responding. You can start again.")
-            starting = true
             HlsState.begin(name)
-            val intent = Intent(ctx, HlsService::class.java)
-                .putExtra(EXTRA_URL, url).putExtra(EXTRA_REFERER, referer)
-                .putExtra(EXTRA_UA, ua).putExtra(EXTRA_NAME, name)
+
+            // The download itself: plain background thread, independent of the service.
+            Thread {
+                val message: String = try {
+                    val file = Hls.download(app, url, referer, ua, name, maxHeight) { _, _ -> }
+                    app.getString(R.string.hls_done, file.name)
+                } catch (e: Hls.Unsupported) {
+                    if (e.canRetryElsewhere) markFailed(url, referer, ua)
+                    e.message ?: app.getString(R.string.hls_failed)
+                } catch (e: Throwable) {
+                    markFailed(url, referer, ua)
+                    app.getString(R.string.hls_failed_why, e.message ?: e.javaClass.simpleName)
+                }
+                HlsState.finish(message)
+                val retry = HlsState.failedUrl
+                Handler(Looper.getMainLooper()).post {
+                    val listener = failureListener
+                    if (retry != null && listener != null) {
+                        listener(message, retry, referer, ua)
+                    } else {
+                        Toast.makeText(app, message, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }.start()
+
+            // Keep-alive and notification. If this cannot start, the download still runs.
             try {
-                ContextCompat.startForegroundService(ctx, intent)
-                Toast.makeText(ctx, R.string.hls_started, Toast.LENGTH_SHORT).show()
+                ContextCompat.startForegroundService(
+                    app,
+                    Intent(app, HlsService::class.java).putExtra(EXTRA_NAME, name)
+                )
             } catch (e: Exception) {
-                HlsState.finish("Could not start the download: " + (e.message ?: e.javaClass.simpleName))
-                Toast.makeText(ctx, HlsState.lastMessage, Toast.LENGTH_LONG).show()
-            } finally {
-                starting = false
+                // Progress is still shown under Downloads.
             }
+            Toast.makeText(app, R.string.hls_started, Toast.LENGTH_LONG).show()
         }
     }
 }
