@@ -43,7 +43,12 @@ class BrowserActivity : AppCompatActivity() {
     private lateinit var chrome: FullscreenChromeClient
     private lateinit var shield: ShieldStore
     private lateinit var bridge: DownloadBridge
+    private lateinit var btnVideos: TextView
     private lateinit var startUrl: String
+
+    private class Detected(val key: String, val url: String, val referer: String?, val stream: Boolean)
+    private val detected = ArrayList<Detected>()
+    @Volatile private var pageUrl: String = ""
 
     @Volatile
     private var pageSite = ""
@@ -68,6 +73,8 @@ class BrowserActivity : AppCompatActivity() {
         content = findViewById(R.id.content)
         shield = ShieldStore(this)
         bridge = DownloadBridge(applicationContext)
+        btnVideos = findViewById(R.id.btnVideos)
+        btnVideos.setOnClickListener { showVideoList() }
 
         val host = Uri.parse(startUrl).host
         pageSite = siteKey(host)
@@ -132,6 +139,9 @@ class BrowserActivity : AppCompatActivity() {
                 request: WebResourceRequest?
             ): WebResourceResponse? {
                 val r = request ?: return null
+                if (r.method == "GET" && looksLikeVideo(r.url) &&
+                    !(shield.isOn(pageSite) && AdBlocker.isBlocked(r.url.host))
+                ) noteVideo(r.url, r.requestHeaders["Referer"] ?: pageUrl)
                 if (r.isForMainFrame) return null
                 if (!shield.isOn(pageSite)) return null
                 val host = r.url.host ?: return null
@@ -143,6 +153,9 @@ class BrowserActivity : AppCompatActivity() {
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                pageUrl = url ?: ""
+                synchronized(detected) { detected.clear() }
+                updateVideoButton()
                 val host = Uri.parse(url ?: "").host
                 if (host != null) {
                     pageSite = siteKey(host)
@@ -299,6 +312,51 @@ class BrowserActivity : AppCompatActivity() {
         } catch (e: Exception) {
             Toast.makeText(this, R.string.no_app, Toast.LENGTH_SHORT).show()
         }
+    }
+
+    private fun looksLikeVideo(uri: Uri): Boolean {
+        val path = (uri.path ?: "").lowercase()
+        return path.endsWith(".mp4") || path.endsWith(".webm") || path.endsWith(".m4v") ||
+            path.endsWith(".mov") || path.endsWith(".mkv") || path.endsWith(".m3u8")
+    }
+
+    private fun noteVideo(uri: Uri, referer: String?) {
+        val key = (uri.host ?: "") + (uri.path ?: "")
+        synchronized(detected) {
+            if (detected.size >= 30 || detected.any { it.key == key }) return
+            detected.add(Detected(key, uri.toString(), referer,
+                (uri.path ?: "").lowercase().endsWith(".m3u8")))
+        }
+        runOnUiThread { updateVideoButton() }
+    }
+
+    private fun updateVideoButton() {
+        val count = synchronized(detected) { detected.size }
+        btnVideos.visibility = if (count > 0) View.VISIBLE else View.GONE
+        btnVideos.text = getString(R.string.videos_found, count)
+    }
+
+    private fun showVideoList() {
+        val list = synchronized(detected) { ArrayList(detected) }
+        if (list.isEmpty()) return
+        val labels = list.map {
+            (if (it.stream) getString(R.string.stream_label) + ": " else "") +
+                URLUtil.guessFileName(it.url, null, null) + "\\n" + (Uri.parse(it.url).host ?: "")
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.videos_title)
+            .setItems(labels) { _, i ->
+                val d = list[i]
+                if (d.stream) {
+                    val title = (web.title ?: "").trim().ifEmpty { "video" }
+                    HlsService.start(this, d.url, d.referer ?: web.url,
+                        web.settings.userAgentString, Downloads.sanitize(title).take(80))
+                } else {
+                    Downloads.enqueue(this, d.url, web.settings.userAgentString, null, null, d.referer ?: web.url)
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
     }
 
     private fun toggleShield() {
