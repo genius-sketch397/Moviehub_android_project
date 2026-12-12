@@ -42,4 +42,7 @@
     <string name="hls_done">Saved: %1$s</string>
     <string name="hls_failed">Could not save this stream</string>
     <string name="hls_failed_why">Could not save this stream: %1$s</string>
+    <string name="hls_active_title">Saving stream: %1$s</string>
+    <string name="hls_last_title">Last stream download</string>
+    <string name="dismiss">Dismiss</string>
 </resources>
