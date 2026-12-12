@@ -1,111 +1,681 @@
 package com.moviehub.app
 
 import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.webkit.CookieManager
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
+import java.security.GeneralSecurityException
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
-/** Downloads clear, completed HLS playlists only. DRM/encrypted and live streams are not supported. */
+/** Progress of the current stream download, readable from any screen. */
+object HlsState {
+    @Volatile var active = false
+    @Volatile var name = ""
+    @Volatile var phase = ""
+    @Volatile var done = 0
+    @Volatile var bytes = 0L
+    @Volatile var total = 0
+    @Volatile var cancel = false
+    @Volatile var lastBeat = 0L
+    @Volatile var lastMessage = ""
+    @Volatile var failedUrl: String? = null
+    @Volatile var failedReferer: String? = null
+    @Volatile var failedUa: String? = null
+
+    fun begin(n: String) {
+        name = n
+        phase = "Starting"
+        done = 0
+        bytes = 0L
+        total = 0
+        cancel = false
+        lastMessage = ""
+        failedUrl = null
+        lastBeat = System.currentTimeMillis()
+        active = true
+    }
+
+    fun beat() {
+        lastBeat = System.currentTimeMillis()
+    }
+
+    fun finish(message: String) {
+        lastMessage = message
+        active = false
+    }
+}
+
+/**
+ * Saves HLS (.m3u8) streams: picks a quality, downloads the segments in parallel, decrypts AES-128
+ * streams, merges separate audio tracks and rewraps the result as a single .mp4 where possible.
+ * Live streams and DRM-protected streams (SAMPLE-AES, FairPlay, Widevine) are refused.
+ */
 object Hls {
-    class Unsupported(message: String) : Exception(message)
 
-    fun download(ctx: Context, playlistUrl: String, referer: String?, ua: String?,
-                 baseName: String, onProgress: (Int, Int) -> Unit): File {
-        var url = playlistUrl
-        var text = fetchText(url, ua, referer)
-        if (!text.trimStart().startsWith("#EXTM3U")) throw Unsupported("Not a valid HLS playlist")
+    class Unsupported(message: String, val canRetryElsewhere: Boolean = true) : Exception(message)
 
-        if (text.contains("#EXT-X-STREAM-INF")) {
-            var bestBandwidth = -1L
-            var best: String? = null
-            val lines = text.lines()
-            for (i in lines.indices) {
-                val line = lines[i].trim()
-                if (!line.startsWith("#EXT-X-STREAM-INF")) continue
-                val bandwidth = Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                var j = i + 1
-                while (j < lines.size && (lines[j].isBlank() || lines[j].startsWith("#"))) j++
-                if (j < lines.size && bandwidth > bestBandwidth) {
-                    bestBandwidth = bandwidth
-                    best = lines[j].trim()
+    class HttpException(val code: Int) : IOException("HTTP $code")
+
+    /** What a quick look at a playlist tells us; shown in the list of detected videos. */
+    class StreamInfo(
+        val master: Boolean,
+        val heights: List<Int>,
+        val live: Boolean,
+        val unsupported: String?,
+        val durationSec: Double,
+        val children: List<String>
+    )
+
+    private class Variant(val url: String, val bandwidth: Long, val height: Int, val audioGroup: String?)
+    private class Rendition(val url: String, val isDefault: Boolean)
+    private class Master(val variants: List<Variant>, val audio: Map<String, List<Rendition>>, val children: List<String>)
+    private class KeyInfo(val uri: String, val iv: ByteArray?)
+    private class Seg(val url: String, val range: LongArray?, val key: KeyInfo?, val seq: Long)
+    private class Media(
+        val segs: List<Seg>,
+        val initUrl: String?,
+        val initRange: LongArray?,
+        val ended: Boolean,
+        val duration: Double
+    )
+
+    private class Session(val ua: String?, val referer: String?) {
+        val keys = ConcurrentHashMap<String, ByteArray>()
+    }
+
+    private const val MAX_PLAYLIST = 8 * 1024 * 1024
+    private const val THREADS = 6
+    private const val WINDOW = 12
+
+    // ---------------------------------------------------------------- probing
+
+    /** Reads a playlist and reports what it is. Returns null if it cannot be read or is not HLS. */
+    fun probe(playlistUrl: String, referer: String?, ua: String?): StreamInfo? {
+        return try {
+            val text = clean(fetchText(playlistUrl, ua, referer))
+            if (!text.startsWith("#EXTM3U")) return null
+            if (text.contains("#EXT-X-STREAM-INF")) {
+                val m = parseMaster(text, playlistUrl)
+                val heights = m.variants.map { it.height }.filter { it > 0 }.distinct().sortedDescending()
+                StreamInfo(true, heights, false, null, 0.0, m.children)
+            } else {
+                var unsupported: String? = null
+                try {
+                    parseMedia(text, playlistUrl)
+                } catch (e: Unsupported) {
+                    unsupported = e.message
                 }
-            }
-            url = resolve(url, best ?: throw Unsupported("No video variant found"))
-            text = fetchText(url, ua, referer)
-        }
-
-        for (line in text.lines()) {
-            if (line.startsWith("#EXT-X-KEY") && !line.contains("METHOD=NONE"))
-                throw Unsupported("Encrypted streams cannot be downloaded")
-            if (line.startsWith("#EXT-X-BYTERANGE"))
-                throw Unsupported("This playlist uses an unsupported byte-range format")
-        }
-        if (!text.contains("#EXT-X-ENDLIST")) throw Unsupported("Live streams cannot be saved")
-
-        val init = Regex("#EXT-X-MAP:[^\\n]*URI=\"([^\"]+)\"").find(text)?.groupValues?.get(1)
-        val segments = text.lines().map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("#") }
-            .map { resolve(url, it) }
-        if (segments.isEmpty()) throw Unsupported("No media segments found")
-
-        val dir = Downloads.dir(ctx)
-        val ext = if (init != null) ".mp4" else ".ts"
-        val name = Downloads.uniqueName(dir, Downloads.sanitize(baseName).substringBeforeLast('.', baseName) + ext)
-        val temp = File(dir, "$name.part")
-        try {
-            temp.outputStream().buffered().use { out ->
-                if (init != null) out.write(fetchBytes(resolve(url, init), ua, referer))
-                segments.forEachIndexed { index, segment ->
-                    out.write(fetchBytes(segment, ua, referer))
-                    onProgress(index + 1, segments.size)
+                val live = !text.contains("#EXT-X-ENDLIST") && !text.contains("#EXT-X-PLAYLIST-TYPE:VOD")
+                var dur = 0.0
+                for (l in text.lines()) {
+                    if (l.startsWith("#EXTINF:")) {
+                        dur += l.substringAfter(':').substringBefore(',').trim().toDoubleOrNull() ?: 0.0
+                    }
                 }
+                StreamInfo(false, emptyList(), live, unsupported, dur, emptyList())
             }
-            val result = File(dir, name)
-            if (!temp.renameTo(result)) throw IOException("Could not finish saving the file")
-            return result
         } catch (e: Exception) {
-            temp.delete()
+            null
+        }
+    }
+
+    // ---------------------------------------------------------------- download
+
+    fun download(
+        ctx: Context,
+        playlistUrl: String,
+        referer: String?,
+        ua: String?,
+        baseName: String,
+        maxHeight: Int = Int.MAX_VALUE,
+        onProgress: (Int, Int) -> Unit
+    ): File {
+        try {
+            return downloadInner(ctx, playlistUrl, referer, ua, baseName, maxHeight, onProgress)
+        } catch (e: HttpException) {
+            if (e.code == 401 || e.code == 403 || e.code == 410) {
+                throw Unsupported(
+                    "The site refused access (HTTP ${e.code}). The link may have expired: " +
+                        "reload the page, play the video and try again."
+                )
+            }
             throw e
         }
     }
 
-    private fun open(address: String, ua: String?, referer: String?): HttpURLConnection {
-        var current = address
-        repeat(9) { hop ->
-            val connection = URL(current).openConnection() as HttpURLConnection
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = 20000
-            connection.readTimeout = 30000
-            connection.setRequestProperty("User-Agent", ua ?: "Mozilla/5.0")
-            connection.setRequestProperty("Accept", "*/*")
-            if (!referer.isNullOrBlank()) connection.setRequestProperty("Referer", referer)
-            CookieManager.getInstance().getCookie(current)?.let { connection.setRequestProperty("Cookie", it) }
-            val code = connection.responseCode
-            if (code in 300..399) {
-                val location = connection.getHeaderField("Location")
-                connection.disconnect()
-                if (location.isNullOrBlank() || hop == 8) throw IOException("Too many redirects")
-                current = resolve(current, location)
-            } else {
-                if (code !in 200..299) {
-                    connection.disconnect()
-                    throw IOException("HTTP $code")
-                }
-                return connection
+    private fun downloadInner(
+        ctx: Context,
+        playlistUrl: String,
+        referer: String?,
+        ua: String?,
+        baseName: String,
+        maxHeight: Int,
+        onProgress: (Int, Int) -> Unit
+    ): File {
+        val session = Session(ua, referer)
+        var url = playlistUrl
+        HlsState.phase = "Reading playlist"
+        HlsState.beat()
+        var text = clean(fetchText(url, ua, referer))
+        if (!text.startsWith("#EXTM3U")) throw Unsupported("This is not a valid playlist.")
+
+        var audioUrl: String? = null
+        if (text.contains("#EXT-X-STREAM-INF")) {
+            val master = parseMaster(text, url)
+            if (master.variants.isEmpty()) throw Unsupported("No video found in this playlist.")
+            val allowed = master.variants.filter { maxHeight == Int.MAX_VALUE || it.height == 0 || it.height <= maxHeight }
+            val candidates = if (allowed.isEmpty()) listOf(master.variants.minByOrNull { it.height }!!) else allowed
+            val best = candidates.maxWithOrNull(compareBy<Variant>({ it.height }, { it.bandwidth }))!!
+            url = best.url
+            val group = best.audioGroup
+            if (group != null) {
+                val list = master.audio[group]
+                audioUrl = (list?.firstOrNull { it.isDefault } ?: list?.firstOrNull())?.url
+            }
+            text = clean(fetchText(url, ua, referer))
+            if (!text.startsWith("#EXTM3U")) throw Unsupported("This is not a valid playlist.")
+        }
+
+        val video = parseMedia(text, url)
+        if (!video.ended) throw Unsupported("This is a live stream, which cannot be saved.", false)
+        if (video.segs.isEmpty()) throw Unsupported("No video segments found.")
+
+        var audio: Media? = null
+        if (audioUrl != null && audioUrl != url) {
+            try {
+                val a = parseMedia(clean(fetchText(audioUrl, ua, referer)), audioUrl)
+                if (a.ended && a.segs.isNotEmpty()) audio = a
+            } catch (e: Unsupported) {
+                throw e
+            } catch (e: IOException) {
+                audio = null // the video still downloads without its separate audio
             }
         }
-        throw IOException("Too many redirects")
+
+        val dir = Downloads.dir(ctx)
+        if (dir.usableSpace < 100L * 1024 * 1024) throw Unsupported("Not enough free storage on the phone.")
+        val fmp4 = video.initUrl != null
+        val safeBase = Downloads.sanitize(baseName)
+        val firstName = Downloads.uniqueName(dir, safeBase + (if (fmp4) ".mp4" else ".ts"))
+        val videoPart = File(dir, "$firstName.part")
+        val audioPart = File(dir, "$firstName.audio.part")
+
+        HlsState.total = video.segs.size + (audio?.segs?.size ?: 0)
+        HlsState.done = 0
+        HlsState.phase = "Downloading"
+        HlsState.beat()
+
+        val pool = Executors.newFixedThreadPool(THREADS)
+        try {
+            downloadTrack(pool, session, video, videoPart, onProgress)
+            if (audio != null) downloadTrack(pool, session, audio, audioPart, onProgress)
+        } catch (e: Throwable) {
+            videoPart.delete()
+            audioPart.delete()
+            throw e
+        } finally {
+            pool.shutdownNow()
+        }
+
+        HlsState.phase = "Finishing"
+        HlsState.beat()
+        val joined = File(dir, firstName)
+        videoPart.renameTo(joined)
+
+        if (audio != null) {
+            val mp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
+            if (mux(listOf(joined, audioPart), mp4)) {
+                joined.delete()
+                audioPart.delete()
+                return mp4
+            }
+            mp4.delete()
+            // Could not merge: keep both so nothing is lost.
+            val keepAudio = File(dir, Downloads.uniqueName(dir, "$safeBase (audio).ts"))
+            audioPart.renameTo(keepAudio)
+            return joined
+        }
+        if (!fmp4) {
+            HlsState.phase = "Converting to mp4"
+            HlsState.beat()
+            val mp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
+            if (mux(listOf(joined), mp4)) {
+                joined.delete()
+                return mp4
+            }
+            mp4.delete()
+        }
+        return joined
     }
 
-    private fun fetchBytes(address: String, ua: String?, referer: String?): ByteArray {
-        val connection = open(address, ua, referer)
-        return try { connection.inputStream.use { it.readBytes() } } finally { connection.disconnect() }
+    /** Downloads one playlist's segments in parallel but writes them in order. */
+    private fun downloadTrack(
+        pool: java.util.concurrent.ExecutorService,
+        session: Session,
+        media: Media,
+        dest: File,
+        onProgress: (Int, Int) -> Unit
+    ) {
+        val fmp4 = media.initUrl != null
+        dest.outputStream().buffered(256 * 1024).use { out ->
+            if (media.initUrl != null) {
+                val b = fetchRange(media.initUrl, media.initRange, session.ua, session.referer)
+                out.write(b)
+                HlsState.bytes += b.size
+            }
+            val window = ArrayDeque<Future<ByteArray>>()
+            fun drain() {
+                val f = window.removeFirst()
+                val bytes = try {
+                    f.get()
+                } catch (e: ExecutionException) {
+                    throw (e.cause ?: e)
+                }
+                out.write(bytes)
+                HlsState.bytes += bytes.size
+                HlsState.done = HlsState.done + 1
+                HlsState.phase = "Downloading (" + (HlsState.bytes / (1024 * 1024)) + " MB)"
+                HlsState.beat()
+                onProgress(HlsState.done, HlsState.total)
+            }
+            for (seg in media.segs) {
+                if (HlsState.cancel) throw Unsupported("Cancelled.", false)
+                window.addLast(pool.submit(Callable { fetchSegment(session, seg, fmp4) }))
+                if (window.size >= WINDOW) drain()
+            }
+            while (window.isNotEmpty()) {
+                if (HlsState.cancel) throw Unsupported("Cancelled.", false)
+                drain()
+            }
+        }
     }
 
-    private fun fetchText(address: String, ua: String?, referer: String?) =
-        String(fetchBytes(address, ua, referer), Charsets.UTF_8)
+    private fun fetchSegment(session: Session, seg: Seg, fmp4: Boolean): ByteArray {
+        var data = fetchWithRetry(seg.url, seg.range, session.ua, session.referer)
+        val key = seg.key
+        if (key != null) {
+            val keyBytes = session.keys.getOrPut(key.uri) {
+                fetchWithRetry(key.uri, null, session.ua, session.referer)
+            }
+            if (keyBytes.size != 16) throw Unsupported("This stream uses an unsupported kind of protection.", false)
+            val iv = key.iv ?: ByteArray(16).also {
+                var s = seg.seq
+                for (i in 15 downTo 8) {
+                    it[i] = (s and 0xff).toByte()
+                    s = s shr 8
+                }
+            }
+            data = decrypt(data, keyBytes, iv)
+        }
+        return if (fmp4) data else stripFakeHeader(data)
+    }
 
-    private fun resolve(base: String, path: String) = URL(URL(base), path).toString()
+    private fun decrypt(data: ByteArray, key: ByteArray, iv: ByteArray): ByteArray {
+        val spec = SecretKeySpec(key, "AES")
+        val ivSpec = IvParameterSpec(iv)
+        return try {
+            val c = Cipher.getInstance("AES/CBC/PKCS5Padding")
+            c.init(Cipher.DECRYPT_MODE, spec, ivSpec)
+            c.doFinal(data)
+        } catch (e: GeneralSecurityException) {
+            // Some servers pad badly: decrypt the whole blocks and keep what comes out.
+            val c = Cipher.getInstance("AES/CBC/NoPadding")
+            c.init(Cipher.DECRYPT_MODE, spec, ivSpec)
+            c.doFinal(data, 0, data.size - data.size % 16)
+        }
+    }
+
+    /**
+     * Some sites put a fake image header in front of every .ts segment. A real transport stream
+     * has a 0x47 byte every 188 bytes, so skip to the first spot where that holds.
+     */
+    private fun stripFakeHeader(b: ByteArray): ByteArray {
+        if (b.size < 400 || b[0] == 0x47.toByte()) return b
+        val limit = b.size - 377
+        var i = 1
+        while (i < limit) {
+            if (b[i] == 0x47.toByte() && b[i + 188] == 0x47.toByte() && b[i + 376] == 0x47.toByte()) {
+                return b.copyOfRange(i, b.size)
+            }
+            i++
+        }
+        return b
+    }
+
+    // ---------------------------------------------------------------- parsing
+
+    private fun clean(text: String): String = text.removePrefix("\uFEFF").trim()
+
+    private fun attrs(line: String): Map<String, String> {
+        val map = HashMap<String, String>()
+        val rest = line.substringAfter(':', "")
+        for (m in Regex("([A-Z0-9-]+)=(\"[^\"]*\"|[^,]*)").findAll(rest)) {
+            map[m.groupValues[1]] = m.groupValues[2].trim().removeSurrounding("\"")
+        }
+        return map
+    }
+
+    private fun parseMaster(text: String, base: String): Master {
+        val lines = text.lines().map { it.trim() }
+        val variants = ArrayList<Variant>()
+        val audio = HashMap<String, ArrayList<Rendition>>()
+        val children = ArrayList<String>()
+        for (i in lines.indices) {
+            val l = lines[i]
+            if (l.startsWith("#EXT-X-STREAM-INF:")) {
+                val a = attrs(l)
+                var j = i + 1
+                while (j < lines.size && (lines[j].isEmpty() || lines[j].startsWith("#"))) j++
+                if (j >= lines.size) continue
+                val height = a["RESOLUTION"]?.substringAfter('x', "")?.toIntOrNull() ?: 0
+                val bw = a["AVERAGE-BANDWIDTH"]?.toLongOrNull() ?: a["BANDWIDTH"]?.toLongOrNull() ?: 0L
+                val url = resolve(base, lines[j])
+                variants.add(Variant(url, bw, height, a["AUDIO"]))
+                children.add(url)
+            } else if (l.startsWith("#EXT-X-MEDIA:")) {
+                val a = attrs(l)
+                val uri = a["URI"] ?: continue
+                val url = resolve(base, uri)
+                children.add(url)
+                if (a["TYPE"] == "AUDIO") {
+                    val group = a["GROUP-ID"] ?: continue
+                    audio.getOrPut(group) { ArrayList() }.add(Rendition(url, a["DEFAULT"] == "YES"))
+                }
+            }
+        }
+        return Master(variants, audio, children)
+    }
+
+    private fun parseMedia(text: String, base: String): Media {
+        var seq = 0L
+        var key: KeyInfo? = null
+        var initUrl: String? = null
+        var initRange: LongArray? = null
+        var pendingLen = -1L
+        var pendingOff = -1L
+        var ended = false
+        var vod = false
+        var duration = 0.0
+        val lastEnd = HashMap<String, Long>()
+        val segs = ArrayList<Seg>()
+
+        for (raw in text.lines()) {
+            val l = raw.trim()
+            if (l.isEmpty()) continue
+            if (l.startsWith("#")) {
+                when {
+                    l.startsWith("#EXT-X-MEDIA-SEQUENCE:") ->
+                        seq = l.substringAfter(':').trim().toLongOrNull() ?: 0L
+                    l.startsWith("#EXT-X-PLAYLIST-TYPE:") -> vod = l.endsWith("VOD")
+                    l.startsWith("#EXT-X-ENDLIST") -> ended = true
+                    l.startsWith("#EXTINF:") ->
+                        duration += l.substringAfter(':').substringBefore(',').trim().toDoubleOrNull() ?: 0.0
+                    l.startsWith("#EXT-X-KEY:") -> key = parseKey(l, base)
+                    l.startsWith("#EXT-X-MAP:") -> {
+                        val a = attrs(l)
+                        val uri = a["URI"]
+                        if (uri != null && initUrl == null) {
+                            initUrl = resolve(base, uri)
+                            val br = a["BYTERANGE"]
+                            if (br != null) {
+                                val len = br.substringBefore('@').toLongOrNull()
+                                val off = br.substringAfter('@', "0").toLongOrNull()
+                                if (len != null && off != null) initRange = longArrayOf(off, len)
+                            }
+                        }
+                    }
+                    l.startsWith("#EXT-X-BYTERANGE:") -> {
+                        val v = l.substringAfter(':').trim()
+                        pendingLen = v.substringBefore('@').toLongOrNull() ?: -1L
+                        pendingOff = if (v.contains('@')) v.substringAfter('@').toLongOrNull() ?: -1L else -1L
+                    }
+                }
+            } else {
+                val url = resolve(base, l)
+                var range: LongArray? = null
+                if (pendingLen >= 0) {
+                    val start = if (pendingOff >= 0) pendingOff else (lastEnd[url] ?: 0L)
+                    range = longArrayOf(start, pendingLen)
+                    lastEnd[url] = start + pendingLen
+                }
+                pendingLen = -1L
+                pendingOff = -1L
+                segs.add(Seg(url, range, key, seq + segs.size))
+            }
+        }
+        return Media(segs, initUrl, initRange, ended || vod, duration)
+    }
+
+    private fun parseKey(line: String, base: String): KeyInfo? {
+        val a = attrs(line)
+        val method = a["METHOD"] ?: "NONE"
+        if (method == "NONE") return null
+        val format = a["KEYFORMAT"] ?: "identity"
+        if (method != "AES-128" || format != "identity") {
+            throw Unsupported("This stream uses DRM protection, so it cannot be saved.", false)
+        }
+        val uri = a["URI"] ?: throw Unsupported("This stream's key is missing.")
+        var iv: ByteArray? = null
+        val ivText = a["IV"]
+        if (ivText != null) {
+            val hex = ivText.removePrefix("0x").removePrefix("0X").padStart(32, '0')
+            if (hex.length == 32 && hex.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }) {
+                iv = ByteArray(16) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+            }
+        }
+        return KeyInfo(resolve(base, uri), iv)
+    }
+
+    // ---------------------------------------------------------------- network
+
+    private fun open(startUrl: String, ua: String?, referer: String?, range: String?): HttpURLConnection {
+        var current = startUrl
+        var redirects = 0
+        val origin = originOf(referer)
+        while (true) {
+            val c = URL(current).openConnection() as HttpURLConnection
+            c.instanceFollowRedirects = false
+            c.connectTimeout = 20000
+            c.readTimeout = 30000
+            c.setRequestProperty("User-Agent", ua ?: "Mozilla/5.0")
+            c.setRequestProperty("Accept", "*/*")
+            c.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+            if (!referer.isNullOrBlank()) c.setRequestProperty("Referer", referer)
+            if (origin != null) c.setRequestProperty("Origin", origin)
+            if (range != null) c.setRequestProperty("Range", range)
+            CookieManager.getInstance().getCookie(current)?.let { c.setRequestProperty("Cookie", it) }
+            val code = c.responseCode
+            if (code in 300..399 && redirects < 8) {
+                val loc = c.getHeaderField("Location")
+                c.disconnect()
+                if (loc.isNullOrBlank()) throw IOException("redirect without a location")
+                current = URL(URL(current), loc).toString()
+                redirects++
+                continue
+            }
+            if (code !in 200..299) {
+                c.disconnect()
+                throw HttpException(code)
+            }
+            return c
+        }
+    }
+
+    private fun originOf(referer: String?): String? {
+        if (referer.isNullOrBlank()) return null
+        return try {
+            val u = URL(referer)
+            val port = if (u.port > 0 && u.port != u.defaultPort) ":" + u.port else ""
+            u.protocol + "://" + u.host + port
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun fetchBytes(url: String, ua: String?, referer: String?): ByteArray {
+        val c = open(url, ua, referer, null)
+        try {
+            val out = ByteArrayOutputStream()
+            c.inputStream.use { it.copyTo(out, 65536) }
+            return out.toByteArray()
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    /** range = [start, length]. Works whether or not the server honours the Range header. */
+    private fun fetchRange(url: String, range: LongArray?, ua: String?, referer: String?): ByteArray {
+        if (range == null) return fetchBytes(url, ua, referer)
+        val start = range[0]
+        val len = range[1]
+        val c = open(url, ua, referer, "bytes=" + start + "-" + (start + len - 1))
+        try {
+            val partial = c.responseCode == 206
+            val out = ByteArrayOutputStream()
+            c.inputStream.use { it.copyTo(out, 65536) }
+            val all = out.toByteArray()
+            if (partial) return all
+            val from = start.toInt().coerceAtMost(all.size)
+            val to = (start + len).toInt().coerceAtMost(all.size)
+            return all.copyOfRange(from, to)
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    private fun fetchWithRetry(url: String, range: LongArray?, ua: String?, referer: String?): ByteArray {
+        var lastError: IOException? = null
+        for (attempt in 1..4) {
+            if (HlsState.cancel) throw Unsupported("Cancelled.", false)
+            try {
+                return fetchRange(url, range, ua, referer)
+            } catch (e: HttpException) {
+                // 4xx answers will not change by asking again (except "slow down" ones).
+                if (e.code in 400..499 && e.code != 408 && e.code != 429) throw e
+                lastError = e
+            } catch (e: IOException) {
+                lastError = e
+            }
+            Thread.sleep(600L * attempt)
+        }
+        throw lastError ?: IOException("download failed")
+    }
+
+    private fun fetchText(url: String, ua: String?, referer: String?): String {
+        val bytes = fetchBytes(url, ua, referer)
+        if (bytes.size > MAX_PLAYLIST) throw IOException("playlist too large")
+        return String(bytes, Charsets.UTF_8)
+    }
+
+    private fun resolve(base: String, ref: String): String = URL(URL(base), ref).toString()
+
+    // ---------------------------------------------------------------- muxing
+
+    /**
+     * Rewraps the downloaded file(s) as .mp4 without re-encoding. The first file supplies video
+     * (and its own audio); any further files supply audio only. Returns false if it cannot.
+     */
+    private fun mux(inputs: List<File>, output: File): Boolean {
+        val extractors = ArrayList<MediaExtractor>()
+        val maps = ArrayList<HashMap<Int, Int>>()
+        var mux: MediaMuxer? = null
+        var started = false
+        return try {
+            val muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            mux = muxer
+            for ((n, file) in inputs.withIndex()) {
+                val ex = MediaExtractor()
+                extractors.add(ex)
+                ex.setDataSource(file.absolutePath)
+                val map = HashMap<Int, Int>()
+                for (i in 0 until ex.trackCount) {
+                    val f = ex.getTrackFormat(i)
+                    val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
+                    val wanted = if (n == 0) {
+                        mime.startsWith("video/") || mime.startsWith("audio/")
+                    } else {
+                        mime.startsWith("audio/")
+                    }
+                    if (wanted) {
+                        map[i] = muxer.addTrack(f)
+                        ex.selectTrack(i)
+                    }
+                }
+                maps.add(map)
+            }
+            if (maps.all { it.isEmpty() }) {
+                false
+            } else {
+                muxer.start()
+                started = true
+                val buf = ByteBuffer.allocate(8 * 1024 * 1024)
+                val info = MediaCodec.BufferInfo()
+                while (true) {
+                    // Write whichever input has the earliest sample, so audio and video interleave.
+                    var pick = -1
+                    var bestTime = Long.MAX_VALUE
+                    for (i in extractors.indices) {
+                        if (maps[i].isEmpty()) continue
+                        val t = extractors[i].sampleTime
+                        if (t >= 0 && t < bestTime) {
+                            bestTime = t
+                            pick = i
+                        }
+                    }
+                    if (pick < 0) break
+                    val ex = extractors[pick]
+                    buf.clear()
+                    val n = ex.readSampleData(buf, 0)
+                    if (n < 0) {
+                        ex.advance()
+                        continue
+                    }
+                    info.offset = 0
+                    info.size = n
+                    info.presentationTimeUs = ex.sampleTime
+                    info.flags = if ((ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                        MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    } else {
+                        0
+                    }
+                    val track = maps[pick][ex.sampleTrackIndex]
+                    if (track != null) muxer.writeSampleData(track, buf, info)
+                    ex.advance()
+                }
+                true
+            }
+        } catch (e: Exception) {
+            false
+        } finally {
+            try {
+                if (started) mux?.stop()
+            } catch (e: Exception) {
+            }
+            try {
+                mux?.release()
+            } catch (e: Exception) {
+            }
+            for (ex in extractors) {
+                try {
+                    ex.release()
+                } catch (e: Exception) {
+                }
+            }
+        }
+    }
 }
