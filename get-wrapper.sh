@@ -5,7 +5,6 @@ set -eu
 VERSION="8.7"
 EXPECTED_JAR_SHA256="cb0da6751c2b753a16ac168bb354870ebb1e162e9083f116729cec9c781156b8"
 BASE="https://raw.githubusercontent.com/gradle/gradle/v8.7.0"
-DIST="https://services.gradle.org/distributions"
 
 if ! command -v curl >/dev/null 2>&1; then
   echo "curl is required. Run this script from a shell that includes curl." >&2
@@ -16,7 +15,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' 0 HUP INT TERM
 
-curl -fL --retry 3 "$DIST/gradle-$VERSION-wrapper.jar" -o "$TMP/gradle-wrapper.jar"
+curl -fL --retry 3 "$BASE/gradle/wrapper/gradle-wrapper.jar" -o "$TMP/gradle-wrapper.jar"
 curl -fL --retry 3 "$BASE/gradlew" -o "$TMP/gradlew"
 curl -fL --retry 3 "$BASE/gradlew.bat" -o "$TMP/gradlew.bat"
 
