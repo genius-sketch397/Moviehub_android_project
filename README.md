@@ -1,21 +1,25 @@
 # Movie Hub (Android Studio project)
 
-## Build and run
-1. Install Android Studio: https://developer.android.com/studio
-2. File > Open, choose this MovieHub folder, wait for the Gradle sync to finish
-   (the first sync downloads Gradle and the Android SDK pieces, so it needs internet).
-   If Android Studio offers to upgrade the Android Gradle plugin, you can accept or ignore it.
-3. Plug in your phone (USB debugging on) or start an emulator, then press the green Run button.
-4. To make an APK: Build > Build Bundle(s) / APK(s) > Build APK(s).
+## Build an APK with GitHub Actions
+1. Open the **Actions** tab in this repository.
+2. Select **Build APK**.
+3. For a manual build, tap **Run workflow** and select the `main` branch.
+4. When the run finishes successfully, open it and download the **MovieHub-debug-apk** artifact.
 
-## Where things are
-- app/src/main/assets/www/index.html   your Movie Hub page (replace this file to update the app)
-- app/src/main/assets/adblock/hosts.txt   ad and tracker domains (add one domain per line)
-- BrowserActivity.kt   the in-app browser: shield, redirect/pop-up prompts, external-browser menu
-- MainActivity.kt      hosts your HTML and sends every outside link to the in-app browser
-- Downloads.kt / DownloadsActivity.kt   downloads are stored inside the app and listed under "Downloads"
+The workflow installs JDK 17, Android SDK 34, and Gradle 8.7, then runs
+`gradle assembleDebug`. It does not require a Gradle wrapper script.
 
-## Notes
-- Saved Favourites links, the Favourites password and playlists from the old HTML-to-APK app
-  do not carry over. This app has its own storage.
-- Shield is per site. Tap the shield in the browser bar to turn it off for that site, tap again to turn it back on.
+## Build locally in Android Studio
+Open this repository as an Android project and allow Gradle sync to finish.
+The project uses Android Gradle Plugin 8.5.2, Kotlin 2.0.10, and Java 17.
+The first sync needs internet to download Gradle, Android SDK components, and dependencies.
+
+## Project structure
+- `app/src/main/assets/www/index.html` — Movie Hub web app
+- `app/src/main/assets/adblock/hosts.txt` — ad/tracker block list
+- `app/src/main/java/com/moviehub/app/` — Android Kotlin source
+- `app/src/main/res/` — layouts, icons, menus, and values
+- `.github/workflows/build.yml` — automatic APK build workflow
+
+The APK is a debug build. It can be installed for testing; a release APK should be
+signed separately before distribution.
