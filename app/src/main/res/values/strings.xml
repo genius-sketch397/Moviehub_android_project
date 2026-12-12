@@ -33,4 +33,13 @@
     <string name="dl_copy_saved">Copy saved to Downloads/Movie Hub</string>
     <string name="dl_copy_failed">Could not save a copy. Use Share on this Android version.</string>
     <string name="dl_cannot_play">This file cannot be played in the app. Try Open with another app.</string>
+    <string name="videos_found">Download (%1$d)</string>
+    <string name="videos_title">Videos found on this page</string>
+    <string name="stream_label">Stream</string>
+    <string name="hls_starting">Starting...</string>
+    <string name="hls_started">Saving stream. You can follow it in the notification.</string>
+    <string name="hls_busy">A stream download is already running</string>
+    <string name="hls_done">Saved: %1$s</string>
+    <string name="hls_failed">Could not save this stream</string>
+    <string name="hls_failed_why">Could not save this stream: %1$s</string>
 </resources>
