@@ -6,13 +6,17 @@
 3. For a manual build, tap **Run workflow** and select the `main` branch.
 4. When the run finishes successfully, open it and download the **MovieHub-debug-apk** artifact.
 
-The workflow installs JDK 17, Android SDK 34, and Gradle 8.7, then runs
-`gradle assembleDebug`. It does not require a Gradle wrapper script.
+The workflow installs JDK 17 and Android SDK 34, installs the official Gradle 8.7 wrapper files,
+then builds the debug APK with `./gradlew assembleDebug`.
 
-## Build locally in Android Studio
-Open this repository as an Android project and allow Gradle sync to finish.
-The project uses Android Gradle Plugin 8.5.2, Kotlin 2.0.10, and Java 17.
-The first sync needs internet to download Gradle, Android SDK components, and dependencies.
+## Build locally
+1. Install Android Studio and open this project.
+2. Or, from the project folder, run `sh get-wrapper.sh` once. The script downloads the official
+   Gradle 8.7 wrapper scripts and JAR, verifies the JAR's SHA-256 checksum, and installs them.
+3. Run `./gradlew assembleDebug` (or `gradlew.bat assembleDebug` on Windows).
+
+The first build needs internet to download Gradle, Android SDK components, and dependencies.
+The Gradle distribution checksum is pinned in `gradle/wrapper/gradle-wrapper.properties`.
 
 ## Project structure
 - `app/src/main/assets/www/index.html` — Movie Hub web app
