@@ -18,10 +18,118 @@ import android.webkit.WebView
 import android.widget.Toast
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 object Downloads {
     private const val FOLDER = "Movie Hub"
+
+    private class Pending(
+        val url: String,
+        val userAgent: String?,
+        val mime: String?,
+        val referer: String?,
+        val name: String
+    )
+
+    private val pending = ConcurrentHashMap<Long, Pending>()
+
+    /** Set by the in-app browser while it is on screen, so a failure can offer "open in browser". */
+    @Volatile
+    var failureListener: ((String, String?, String, String?) -> Unit)? = null
+
+    private fun toast(ctx: Context, msg: String) {
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun describe(reason: Int): String = when {
+        reason in 100..599 -> "HTTP $reason"
+        reason == 1001 -> "file error"
+        reason == 1002 -> "unhandled response"
+        reason == 1004 -> "bad data from server"
+        reason == 1005 -> "too many redirects"
+        reason == 1006 -> "not enough space"
+        reason == 1008 -> "cannot resume"
+        else -> "error $reason"
+    }
+
+    /** Called when Android's Download Manager finishes. If it failed, try once inside the app. */
+    fun onDownloadComplete(ctx: Context, id: Long) {
+        val p = pending.remove(id) ?: return
+        val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        var status = -1
+        var reason = 0
+        dm.query(DownloadManager.Query().setFilterById(id))?.use { c ->
+            if (c.moveToFirst()) {
+                status = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+                reason = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))
+            }
+        }
+        if (status == DownloadManager.STATUS_SUCCESSFUL) {
+            toast(ctx, "Download finished: " + p.name)
+            return
+        }
+        toast(ctx, "Download Manager failed (" + describe(reason) + "). Trying again inside the app...")
+        Thread { httpDownload(ctx, p) }.start()
+    }
+
+    /** Second attempt: the app downloads the file itself with the page's cookies and referer. */
+    private fun httpDownload(ctx: Context, p: Pending) {
+        var part: File? = null
+        var conn: HttpURLConnection? = null
+        try {
+            var currentUrl = p.url
+            var redirects = 0
+            while (true) {
+                val c = URL(currentUrl).openConnection() as HttpURLConnection
+                conn = c
+                c.instanceFollowRedirects = false
+                c.connectTimeout = 20000
+                c.readTimeout = 30000
+                c.setRequestProperty("User-Agent", p.userAgent ?: "Mozilla/5.0")
+                c.setRequestProperty("Accept", "*/*")
+                c.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                if (!p.referer.isNullOrBlank()) c.setRequestProperty("Referer", p.referer)
+                CookieManager.getInstance().getCookie(currentUrl)?.let { c.setRequestProperty("Cookie", it) }
+                val code = c.responseCode
+                if (code in 300..399 && redirects < 8) {
+                    val loc = c.getHeaderField("Location")
+                    c.disconnect()
+                    if (loc.isNullOrBlank()) throw IOException("redirect without a location")
+                    currentUrl = URL(URL(currentUrl), loc).toString()
+                    redirects++
+                    continue
+                }
+                if (code !in 200..299) throw IOException("HTTP $code")
+                val dir = dir(ctx)
+                val finalName = uniqueName(dir, p.name)
+                val tmp = File(dir, "$finalName.part")
+                part = tmp
+                c.inputStream.use { input ->
+                    tmp.outputStream().use { out -> input.copyTo(out, 65536) }
+                }
+                tmp.renameTo(File(dir, finalName))
+                toast(ctx, "Download finished: $finalName")
+                return
+            }
+        } catch (e: Exception) {
+            part?.delete()
+            val msg = "The site refused the download (" + (e.message ?: "unknown error") + ")."
+            val listener = failureListener
+            if (listener != null) {
+                Handler(Looper.getMainLooper()).post { listener(msg, p.referer, p.url, p.userAgent) }
+            } else {
+                toast(ctx, msg)
+            }
+        } finally {
+            conn?.disconnect()
+        }
+    }
 
     /** Downloads live inside the app's own storage (no permission needed). */
     fun dir(ctx: Context): File {
@@ -70,7 +178,8 @@ object Downloads {
             req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             req.setDestinationInExternalFilesDir(ctx, Environment.DIRECTORY_DOWNLOADS, name)
             val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            dm.enqueue(req)
+            val id = dm.enqueue(req)
+            pending[id] = Pending(url, userAgent, mime, referer, name)
             Toast.makeText(ctx, "Downloading $name (see Downloads in the menu)", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             Toast.makeText(ctx, "Download failed: " + (e.message ?: "unknown error"), Toast.LENGTH_LONG).show()
