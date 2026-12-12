@@ -21,11 +21,14 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.webkit.JavascriptInterface
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.PopupMenu
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -43,12 +46,7 @@ class BrowserActivity : AppCompatActivity() {
     private lateinit var chrome: FullscreenChromeClient
     private lateinit var shield: ShieldStore
     private lateinit var bridge: DownloadBridge
-    private lateinit var btnVideos: TextView
     private lateinit var startUrl: String
-
-    private class Detected(val key: String, val url: String, val referer: String?, val stream: Boolean)
-    private val detected = ArrayList<Detected>()
-    @Volatile private var pageUrl: String = ""
 
     @Volatile
     private var pageSite = ""
@@ -56,6 +54,24 @@ class BrowserActivity : AppCompatActivity() {
     private var promptOpen = false
     private var allowedOnce: String? = null
     private val declined = HashSet<String>()
+
+    private class Detected(val key: String, val url: String, val referer: String?, val stream: Boolean) {
+        @Volatile var info: Hls.StreamInfo? = null
+        @Volatile var probed = false
+    }
+
+    private val probePool = java.util.concurrent.Executors.newFixedThreadPool(2)
+
+    private val detected = ArrayList<Detected>()
+    private lateinit var btnVideos: TextView
+
+    @Volatile
+    private var pageUrl: String = ""
+
+    private var sniffInjectedAtStart = false
+
+    @Volatile
+    private var userAgent: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -69,12 +85,11 @@ class BrowserActivity : AppCompatActivity() {
         urlText = findViewById(R.id.urlText)
         progress = findViewById(R.id.progress)
         btnShield = findViewById(R.id.btnShield)
+        btnVideos = findViewById(R.id.btnVideos)
         fullscreen = findViewById(R.id.fullscreen)
         content = findViewById(R.id.content)
         shield = ShieldStore(this)
         bridge = DownloadBridge(applicationContext)
-        btnVideos = findViewById(R.id.btnVideos)
-        btnVideos.setOnClickListener { showVideoList() }
 
         val host = Uri.parse(startUrl).host
         pageSite = siteKey(host)
@@ -84,6 +99,7 @@ class BrowserActivity : AppCompatActivity() {
         findViewById<ImageButton>(R.id.btnClose).setOnClickListener { finish() }
         btnShield.setOnClickListener { toggleShield() }
         findViewById<ImageButton>(R.id.btnMore).setOnClickListener { showMenu(it) }
+        btnVideos.setOnClickListener { showVideoList() }
 
         setupWebView()
 
@@ -111,8 +127,15 @@ class BrowserActivity : AppCompatActivity() {
             allowFileAccess = false
             userAgentString = userAgentString.replace("; wv", "")
         }
+        userAgent = web.settings.userAgentString
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
         web.addJavascriptInterface(bridge, "MhBridge")
+        web.addJavascriptInterface(Sniffer(), "MhSniff")
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            // Runs in every frame before the page's own scripts, so embedded players are covered too.
+            WebViewCompat.addDocumentStartJavaScript(web, SNIFFER_JS, setOf("*"))
+            sniffInjectedAtStart = true
+        }
 
         web.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
             if (url.startsWith("blob:")) {
@@ -141,7 +164,9 @@ class BrowserActivity : AppCompatActivity() {
                 val r = request ?: return null
                 if (r.method == "GET" && looksLikeVideo(r.url) &&
                     !(shield.isOn(pageSite) && AdBlocker.isBlocked(r.url.host))
-                ) noteVideo(r.url, r.requestHeaders["Referer"] ?: pageUrl)
+                ) {
+                    noteVideo(r.url, r.requestHeaders["Referer"] ?: pageUrl, looksLikePlaylist(r.url))
+                }
                 if (r.isForMainFrame) return null
                 if (!shield.isOn(pageSite)) return null
                 val host = r.url.host ?: return null
@@ -155,6 +180,7 @@ class BrowserActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 pageUrl = url ?: ""
                 synchronized(detected) { detected.clear() }
+                if (!sniffInjectedAtStart) view?.evaluateJavascript(SNIFFER_JS, null)
                 updateVideoButton()
                 val host = Uri.parse(url ?: "").host
                 if (host != null) {
@@ -166,6 +192,7 @@ class BrowserActivity : AppCompatActivity() {
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
+                if (!sniffInjectedAtStart) view?.evaluateJavascript(SNIFFER_JS, null)
                 if (shield.isOn(pageSite)) {
                     view?.evaluateJavascript(AdBlocker.COSMETIC_JS, null)
                 }
@@ -317,43 +344,152 @@ class BrowserActivity : AppCompatActivity() {
     private fun looksLikeVideo(uri: Uri): Boolean {
         val path = (uri.path ?: "").lowercase()
         return path.endsWith(".mp4") || path.endsWith(".webm") || path.endsWith(".m4v") ||
-            path.endsWith(".mov") || path.endsWith(".mkv") || path.endsWith(".m3u8")
+            path.endsWith(".mov") || path.endsWith(".mkv") || looksLikePlaylist(uri)
     }
 
-    private fun noteVideo(uri: Uri, referer: String?) {
+    /** HLS playlists are not always called .m3u8: also catch ".m3u8" inside the query or path. */
+    private fun looksLikePlaylist(uri: Uri): Boolean {
+        val path = (uri.path ?: "").lowercase()
+        if (path.endsWith(".m3u8") || path.endsWith(".m3u") || path.contains(".m3u8/")) return true
+        val q = (uri.query ?: "").lowercase()
+        return q.contains(".m3u8") || q.contains("m3u8")
+    }
+
+    /** Page scripts call this (on a background thread) when they load something that is an HLS playlist. */
+    private inner class Sniffer {
+        @JavascriptInterface
+        fun found(url: String?, frame: String?) {
+            if (url.isNullOrBlank() || url.length > 4000) return
+            val uri = Uri.parse(url)
+            val scheme = uri.scheme?.lowercase()
+            if (scheme != "http" && scheme != "https") return
+            if (shield.isOn(pageSite) && AdBlocker.isBlocked(uri.host)) return
+            noteVideo(uri, frame?.takeIf { it.startsWith("http") } ?: pageUrl, true)
+        }
+    }
+
+    /** Called on a background thread for every video file the page requests. */
+    private fun noteVideo(uri: Uri, referer: String?, stream: Boolean) {
         val key = (uri.host ?: "") + (uri.path ?: "")
-        synchronized(detected) {
-            if (detected.size >= 30 || detected.any { it.key == key }) return
-            detected.add(Detected(key, uri.toString(), referer,
-                (uri.path ?: "").lowercase().endsWith(".m3u8")))
+        val item: Detected = synchronized(detected) {
+            if (detected.size >= 40 || detected.any { it.key == key }) return
+            Detected(key, uri.toString(), referer, stream).also { detected.add(it) }
         }
         runOnUiThread { updateVideoButton() }
+        if (stream) {
+            val ua = userAgent
+            probePool.execute {
+                try {
+                    item.info = Hls.probe(item.url, referer ?: pageUrl, ua)
+                } catch (e: Exception) {
+                    // leave it unprobed
+                }
+                item.probed = true
+                runOnUiThread { updateVideoButton() }
+            }
+        }
+    }
+
+    /** Playlists listed inside a master playlist are hidden: the master already covers them. */
+    private fun visibleDetected(): List<Detected> {
+        val all = synchronized(detected) { ArrayList(detected) }
+        val hidden = HashSet<String>()
+        for (d in all) {
+            val info = d.info ?: continue
+            if (info.master) {
+                for (c in info.children) {
+                    val u = Uri.parse(c)
+                    hidden.add((u.host ?: "") + (u.path ?: ""))
+                }
+            }
+        }
+        return all.filter { it.key !in hidden }
     }
 
     private fun updateVideoButton() {
-        val count = synchronized(detected) { detected.size }
+        val count = visibleDetected().size
         btnVideos.visibility = if (count > 0) View.VISIBLE else View.GONE
         btnVideos.text = getString(R.string.videos_found, count)
     }
 
+    private fun describe(d: Detected): String {
+        val name = URLUtil.guessFileName(d.url, null, null)
+        val host = Uri.parse(d.url).host ?: ""
+        if (!d.stream) return name + "\n" + host
+        val info = d.info
+        val tags = ArrayList<String>()
+        tags.add(getString(R.string.stream_label))
+        if (info != null) {
+            if (info.master && info.heights.isNotEmpty()) tags.add(info.heights.first().toString() + "p")
+            if (info.durationSec >= 1) tags.add(formatDuration(info.durationSec))
+            if (info.live) tags.add(getString(R.string.stream_live))
+            if (info.unsupported != null) tags.add(getString(R.string.stream_protected))
+        } else if (!d.probed) {
+            tags.add("...")
+        }
+        return tags.joinToString(" \u2022 ") + "\n" + name + " \u2022 " + host
+    }
+
+    private fun formatDuration(sec: Double): String {
+        val t = sec.toLong()
+        val h = t / 3600
+        val m = (t % 3600) / 60
+        val s = t % 60
+        return if (h > 0) String.format("%d:%02d:%02d", h, m, s) else String.format("%d:%02d", m, s)
+    }
+
     private fun showVideoList() {
-        val list = synchronized(detected) { ArrayList(detected) }
+        val list = visibleDetected()
         if (list.isEmpty()) return
-        val labels = list.map {
-            (if (it.stream) getString(R.string.stream_label) + ": " else "") +
-                URLUtil.guessFileName(it.url, null, null) + "\\n" + (Uri.parse(it.url).host ?: "")
-        }.toTypedArray()
-        AlertDialog.Builder(this)
+        val labels = list.map { describe(it) }.toTypedArray()
+        val dialog = AlertDialog.Builder(this)
             .setTitle(R.string.videos_title)
-            .setItems(labels) { _, i ->
+            .setItems(labels) { _, i -> startDownload(list[i]) }
+            .setNegativeButton(R.string.cancel, null)
+            .create()
+        dialog.setOnShowListener {
+            // Long-press an item to send it straight to 1DM+.
+            dialog.listView.setOnItemLongClickListener { _, _, i, _ ->
                 val d = list[i]
-                if (d.stream) {
-                    val title = (web.title ?: "").trim().ifEmpty { "video" }
-                    HlsService.start(this, d.url, d.referer ?: web.url,
-                        web.settings.userAgentString, Downloads.sanitize(title).take(80))
-                } else {
-                    Downloads.enqueue(this, d.url, web.settings.userAgentString, null, null, d.referer ?: web.url)
-                }
+                dialog.dismiss()
+                ExternalDownloader.send(this, d.url, d.referer ?: web.url, userAgent)
+                true
+            }
+        }
+        dialog.show()
+    }
+
+    private fun startDownload(d: Detected) {
+        val ua = web.settings.userAgentString
+        if (!d.stream) {
+            Downloads.enqueue(this, d.url, ua, null, null, d.referer ?: web.url)
+            return
+        }
+        val info = d.info
+        if (info != null && info.live) {
+            Toast.makeText(this, R.string.stream_live_cannot, Toast.LENGTH_LONG).show()
+            return
+        }
+        if (info?.unsupported != null) {
+            Toast.makeText(this, info.unsupported, Toast.LENGTH_LONG).show()
+            return
+        }
+        val title = (web.title ?: "").trim().ifEmpty { "video" }
+        val name = Downloads.sanitize(title).take(80)
+        val referer = d.referer ?: web.url
+        val heights = info?.heights ?: emptyList()
+        if (heights.size < 2) {
+            HlsService.start(this, d.url, referer, ua, name)
+            return
+        }
+        val labels = ArrayList<String>()
+        labels.add(getString(R.string.quality_best, heights.first()))
+        for (h in heights) labels.add(h.toString() + "p")
+        AlertDialog.Builder(this)
+            .setTitle(R.string.quality_title)
+            .setItems(labels.toTypedArray()) { _, i ->
+                val max = if (i == 0) Int.MAX_VALUE else heights[i - 1]
+                HlsService.start(this, d.url, referer, ua, name, max)
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
@@ -410,7 +546,22 @@ class BrowserActivity : AppCompatActivity() {
     }
 
     private fun openExternal() {
-        val url = web.url ?: startUrl
+        openExternalUrl(web.url ?: startUrl)
+    }
+
+    private fun showDownloadFailed(msg: String, page: String?, url: String, referer: String?, ua: String?) {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.dl_failed_title)
+            .setMessage(msg + "\n\n" + getString(R.string.dl_failed_hint_1dm))
+            .setPositiveButton(R.string.send_to_1dm) { _, _ -> ExternalDownloader.send(this, url, referer, ua) }
+            .setNeutralButton(R.string.menu_external) { _, _ ->
+                openExternalUrl(page ?: web.url ?: startUrl)
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun openExternalUrl(url: String) {
         try {
             startActivity(
                 Intent.createChooser(
@@ -437,15 +588,20 @@ class BrowserActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        Downloads.failureListener = null
+        HlsService.failureListener = null
         web.onPause()
     }
 
     override fun onResume() {
         super.onResume()
+        Downloads.failureListener = { msg, page, url, ua -> showDownloadFailed(msg, page, url, page, ua) }
+        HlsService.failureListener = { msg, url, ref, ua -> showDownloadFailed(msg, ref, url, ref, ua) }
         web.onResume()
     }
 
     override fun onDestroy() {
+        probePool.shutdownNow()
         (web.parent as? android.view.ViewGroup)?.removeView(web)
         web.destroy()
         super.onDestroy()
@@ -453,6 +609,95 @@ class BrowserActivity : AppCompatActivity() {
 
     companion object {
         private const val EXTRA_URL = "url"
+
+        private const val SNIFFER_JS = """
+(function(){
+  if (window.__mhSniffed) return;
+  window.__mhSniffed = true;
+  var B = window.MhSniff;
+  if (!B) return;
+  var seen = {};
+  function abs(u){ try { return new URL(u, location.href).href; } catch(e){ return null; } }
+  function report(u){
+    u = abs(u);
+    if (!u || !/^https?:/i.test(u) || seen[u]) return;
+    seen[u] = 1;
+    try { B.found(u, location.href); } catch(e){}
+  }
+  function urlLooksHls(u){ return typeof u === 'string' && /\.m3u8?(\?|#|$|\/)|m3u8/i.test(u); }
+  function typeLooksHls(t){ return /mpegurl/i.test(t || ''); }
+  function skipType(t){ return /^(video|audio|image|font)\//i.test(t || '') || /(javascript|css|html)/i.test(t || ''); }
+
+  var of = window.fetch;
+  if (of) {
+    window.fetch = function(input, init){
+      var u = (typeof input === 'string') ? input : (input && input.url);
+      if (urlLooksHls(u)) report(u);
+      var p = of.apply(this, arguments);
+      try {
+        p.then(function(r){
+          try {
+            var ct = r.headers.get('content-type') || '';
+            if (typeLooksHls(ct)) { report(r.url || u); return; }
+            if (skipType(ct) || !r.body || urlLooksHls(u)) return;
+            var rd = r.clone().body.getReader();
+            rd.read().then(function(x){
+              try { rd.cancel(); } catch(e){}
+              if (x && x.value && x.value.length > 6) {
+                var head = String.fromCharCode.apply(null, x.value.subarray(0, 7));
+                if (head === '#EXTM3U') report(r.url || u);
+              }
+            }).catch(function(){});
+          } catch(e){}
+        }).catch(function(){});
+      } catch(e){}
+      return p;
+    };
+  }
+
+  var xo = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(method, url){
+    try {
+      var self = this, u = url;
+      if (urlLooksHls(String(u))) report(String(u));
+      this.addEventListener('readystatechange', function(){
+        try {
+          if (self.readyState === 2) {
+            var ct = self.getResponseHeader('content-type') || '';
+            if (typeLooksHls(ct)) report(self.responseURL || String(u));
+          } else if (self.readyState === 4 && (self.responseType === '' || self.responseType === 'text')) {
+            var t = self.responseText;
+            if (t && t.length < 4000000 && t.substr(0, 7) === '#EXTM3U') report(self.responseURL || String(u));
+          }
+        } catch(e){}
+      });
+    } catch(e){}
+    return xo.apply(this, arguments);
+  };
+
+  function scan(){
+    try {
+      var els = document.querySelectorAll('video, source');
+      for (var i = 0; i < els.length; i++) {
+        var s = els[i].currentSrc || els[i].src || els[i].getAttribute('src');
+        if (s && urlLooksHls(s)) report(s);
+      }
+    } catch(e){}
+  }
+  try {
+    var d = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+    if (d && d.set) {
+      Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+        configurable: true, enumerable: d.enumerable, get: d.get,
+        set: function(v){ try { if (urlLooksHls(String(v))) report(String(v)); } catch(e){} return d.set.call(this, v); }
+      });
+    }
+  } catch(e){}
+  document.addEventListener('DOMContentLoaded', scan);
+  window.addEventListener('load', scan);
+  setInterval(scan, 3000);
+})();
+"""
 
         fun start(ctx: Context, url: String) {
             ctx.startActivity(Intent(ctx, BrowserActivity::class.java).putExtra(EXTRA_URL, url))
