@@ -116,7 +116,7 @@ class HlsService : Service() {
             Thread {
                 val message: String = try {
                     val file = Hls.download(app, url, referer, ua, name, maxHeight) { _, _ -> }
-                    app.getString(R.string.hls_done, file.name)
+                    app.getString(R.string.hls_done, file.name) + HlsState.note
                 } catch (e: Hls.Unsupported) {
                     if (e.canRetryElsewhere) markFailed(url, referer, ua)
                     e.message ?: app.getString(R.string.hls_failed)
