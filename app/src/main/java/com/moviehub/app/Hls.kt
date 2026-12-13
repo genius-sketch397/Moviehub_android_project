@@ -33,6 +33,7 @@ object HlsState {
     @Volatile var cancel = false
     @Volatile var lastBeat = 0L
     @Volatile var lastMessage = ""
+    @Volatile var note = ""
     @Volatile var failedUrl: String? = null
     @Volatile var failedReferer: String? = null
     @Volatile var failedUa: String? = null
@@ -45,6 +46,7 @@ object HlsState {
         total = 0
         cancel = false
         lastMessage = ""
+        note = ""
         failedUrl = null
         lastBeat = System.currentTimeMillis()
         active = true
@@ -81,7 +83,13 @@ object Hls {
         val children: List<String>
     )
 
-    private class Variant(val url: String, val bandwidth: Long, val height: Int, val audioGroup: String?)
+    private class Variant(
+        val url: String,
+        val bandwidth: Long,
+        val height: Int,
+        val audioGroup: String?,
+        val hasAudioCodec: Boolean?
+    )
     private class Rendition(val url: String, val isDefault: Boolean)
     private class Master(val variants: List<Variant>, val audio: Map<String, List<Rendition>>, val children: List<String>)
     private class KeyInfo(val uri: String, val iv: ByteArray?)
@@ -174,7 +182,7 @@ object Hls {
         var text = clean(fetchText(url, ua, referer))
         if (!text.startsWith("#EXTM3U")) throw Unsupported("This is not a valid playlist.")
 
-        var audioUrls: List<String> = emptyList()
+        var audioUrl: String? = null
         if (text.contains("#EXT-X-STREAM-INF")) {
             val master = parseMaster(text, url)
             if (master.variants.isEmpty()) throw Unsupported("No video found in this playlist.")
@@ -182,14 +190,12 @@ object Hls {
             val candidates = if (allowed.isEmpty()) listOf(master.variants.minByOrNull { it.height }!!) else allowed
             val best = candidates.maxWithOrNull(compareBy<Variant>({ it.height }, { it.bandwidth }))!!
             url = best.url
-            val group = best.audioGroup
-            if (group != null) {
-                val list = master.audio[group].orEmpty()
-                audioUrls = list
-                    .sortedByDescending { it.isDefault }
-                    .map { it.url }
-                    .distinct()
+            var renditions = best.audioGroup?.let { master.audio[it] }
+            if (renditions.isNullOrEmpty() && best.hasAudioCodec != true) {
+                // The video has no audio of its own and names no usable group: use any audio the master offers.
+                renditions = master.audio.values.firstOrNull { it.isNotEmpty() }
             }
+            audioUrl = (renditions?.firstOrNull { it.isDefault } ?: renditions?.firstOrNull())?.url
             text = clean(fetchText(url, ua, referer))
             if (!text.startsWith("#EXTM3U")) throw Unsupported("This is not a valid playlist.")
         }
@@ -199,21 +205,16 @@ object Hls {
         if (video.segs.isEmpty()) throw Unsupported("No video segments found.")
 
         var audio: Media? = null
-        for (audioUrl in audioUrls) {
-            if (audioUrl == url) continue
+        if (audioUrl != null && audioUrl != url) {
             try {
-                val candidate = parseMedia(clean(fetchText(audioUrl, ua, referer)), audioUrl)
-                if (candidate.ended && candidate.segs.isNotEmpty()) {
-                    audio = candidate
-                    break
-                }
+                val a = parseMedia(clean(fetchText(audioUrl, ua, referer)), audioUrl)
+                if (a.ended && a.segs.isNotEmpty()) audio = a
             } catch (e: Unsupported) {
-                // This rendition cannot be used; try another advertised audio rendition.
+                throw e
             } catch (e: IOException) {
-                // This rendition may be stale or unavailable; try another one.
+                audio = null // the video still downloads without its separate audio
             }
         }
-        // If no separate rendition works, continue with the video's own audio, if present.
 
         val dir = Downloads.dir(ctx)
         if (dir.usableSpace < 100L * 1024 * 1024) throw Unsupported("Not enough free storage on the phone.")
@@ -247,28 +248,165 @@ object Hls {
 
         if (audio != null) {
             val mp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
-            if (mux(listOf(joined, audioPart), mp4)) {
+            if (mux(listOf(joined, audioPart), mp4, requireAudioFromLast = true)) {
                 joined.delete()
                 audioPart.delete()
                 return mp4
             }
             mp4.delete()
-            // Could not merge: keep both so nothing is lost.
+            // Could not merge (often an audio codec Android's mp4 writer does not support): keep both.
             val keepAudio = File(dir, Downloads.uniqueName(dir, "$safeBase (audio).ts"))
             audioPart.renameTo(keepAudio)
+            HlsState.note = " The sound is in a separate file (" + keepAudio.name +
+                ") because it could not be merged. 1DM+ can usually merge these."
             return joined
         }
+        var srcAudio = false
         if (!fmp4) {
             HlsState.phase = "Converting to mp4"
             HlsState.beat()
+            srcAudio = tsHasAudio(joined)
             val mp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
-            if (mux(listOf(joined), mp4)) {
+            // Only accept the mp4 if it kept the sound the .ts really contains.
+            if (mux(listOf(joined), mp4) && (!srcAudio || hasAudio(mp4))) {
                 joined.delete()
                 return mp4
             }
             mp4.delete()
+            if (srcAudio) {
+                HlsState.note = " Kept as .ts because converting to mp4 on this phone would lose the sound."
+            }
         }
+        if (!srcAudio && !hasAudio(joined)) noAudioNote()
         return joined
+    }
+
+    /**
+     * Some phones hand back TS audio as raw ADTS data with many AAC frames glued into one sample.
+     * That is not valid inside an mp4: strict players (Samsung, most app players) stay silent while
+     * VLC copes. Split it into single frames without the ADTS headers, each with its own timestamp.
+     * Returns false when the sample is already plain AAC, so the caller writes it unchanged.
+     */
+    private fun writeAdtsFrames(
+        muxer: MediaMuxer,
+        track: Int,
+        buf: ByteBuffer,
+        size: Int,
+        info: MediaCodec.BufferInfo,
+        rate: Int
+    ): Boolean {
+        if (size < 8 || !buf.hasArray()) return false
+        val d = buf.array()
+        val base = buf.arrayOffset()
+        fun u(i: Int) = d[base + i].toInt() and 0xff
+        if (u(0) != 0xff || (u(1) and 0xf0) != 0xf0) return false
+        val startUs = info.presentationTimeUs
+        var p = 0
+        var k = 0
+        while (p + 7 <= size) {
+            if (u(p) != 0xff || (u(p + 1) and 0xf0) != 0xf0) break
+            val header = if ((u(p + 1) and 1) == 1) 7 else 9
+            val len = ((u(p + 3) and 3) shl 11) or (u(p + 4) shl 3) or (u(p + 5) shr 5)
+            if (len <= header || p + len > size) break
+            info.offset = p + header
+            info.size = len - header
+            info.presentationTimeUs = startUs + k * 1024L * 1000000L / rate
+            info.flags = MediaCodec.BUFFER_FLAG_KEY_FRAME
+            muxer.writeSampleData(track, buf, info)
+            p += len
+            k++
+        }
+        return k > 0
+    }
+
+    /** Some TS audio tracks arrive without codec config; mp4 players need it, so build an AAC-LC one. */
+    private fun ensureAacConfig(f: MediaFormat) {
+        if (f.containsKey("csd-0")) return
+        val rates = intArrayOf(96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
+        val rate = if (f.containsKey(MediaFormat.KEY_SAMPLE_RATE)) f.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 44100
+        val ch = if (f.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) f.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2
+        val idx = rates.indexOf(rate)
+        if (idx < 0) return
+        val b0 = (2 shl 3) or (idx shr 1)
+        val b1 = ((idx and 1) shl 7) or (ch shl 3)
+        f.setByteBuffer("csd-0", ByteBuffer.wrap(byteArrayOf(b0.toByte(), b1.toByte())))
+    }
+
+    /** Reads the transport stream's own program table to see whether it carries an audio stream. */
+    private fun tsHasAudio(file: File): Boolean {
+        val buf = ByteArray(188 * 6000)
+        var n = 0
+        try {
+            file.inputStream().use { s ->
+                while (n < buf.size) {
+                    val r = s.read(buf, n, buf.size - n)
+                    if (r < 0) break
+                    n += r
+                }
+            }
+        } catch (e: IOException) {
+            return false
+        }
+        fun u(i: Int) = buf[i].toInt() and 0xff
+        var start = 0
+        while (start < 188 && start + 376 < n && !(u(start) == 0x47 && u(start + 188) == 0x47)) start++
+        val audioTypes = setOf(0x03, 0x04, 0x0F, 0x11, 0x81, 0x87)
+        var pmtPid = -1
+        var p = start
+        while (p + 188 <= n) {
+            if (u(p) == 0x47 && (u(p + 1) and 0x40) != 0) {
+                val pid = ((u(p + 1) and 0x1f) shl 8) or u(p + 2)
+                val afc = (u(p + 3) shr 4) and 3
+                var off = p + 4
+                if ((afc and 2) != 0) off += 1 + u(off)
+                if ((afc and 1) != 0 && off + 12 < p + 188) {
+                    off += 1 + u(off) // pointer field
+                    if (off + 12 < p + 188) {
+                        val secLen = ((u(off + 1) and 0x0f) shl 8) or u(off + 2)
+                        val end = minOf(off + 3 + secLen - 4, p + 188)
+                        if (pid == 0 && pmtPid < 0) {
+                            var q = off + 8
+                            while (q + 4 <= end) {
+                                val prog = (u(q) shl 8) or u(q + 1)
+                                if (prog != 0) {
+                                    pmtPid = ((u(q + 2) and 0x1f) shl 8) or u(q + 3)
+                                    break
+                                }
+                                q += 4
+                            }
+                        } else if (pmtPid >= 0 && pid == pmtPid) {
+                            val infoLen = ((u(off + 10) and 0x0f) shl 8) or u(off + 11)
+                            var q = off + 12 + infoLen
+                            while (q + 5 <= end) {
+                                if (u(q) in audioTypes) return true
+                                q += 5 + (((u(q + 3) and 0x0f) shl 8) or u(q + 4))
+                            }
+                            return false
+                        }
+                    }
+                }
+            }
+            p += 188
+        }
+        return false
+    }
+
+    private fun noAudioNote() {
+        HlsState.note = " No sound was found in this stream. The sound may be in a separate playlist " +
+            "that was not detected: reload the page, and pick the stream shown with a quality tag, " +
+            "or long-press it to send it to 1DM+."
+    }
+
+    private fun hasAudio(file: File): Boolean {
+        val ex = MediaExtractor()
+        return try {
+            ex.setDataSource(file.absolutePath)
+            (0 until ex.trackCount).any { (ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME) ?: "").startsWith("audio/") }
+        } catch (e: Exception) {
+            true // cannot tell: do not raise a false alarm
+        } finally {
+            ex.release()
+        }
     }
 
     /** Downloads one playlist's segments in parallel but writes them in order. */
@@ -393,7 +531,11 @@ object Hls {
                 val height = a["RESOLUTION"]?.substringAfter('x', "")?.toIntOrNull() ?: 0
                 val bw = a["AVERAGE-BANDWIDTH"]?.toLongOrNull() ?: a["BANDWIDTH"]?.toLongOrNull() ?: 0L
                 val url = resolve(base, lines[j])
-                variants.add(Variant(url, bw, height, a["AUDIO"]))
+                val codecs = a["CODECS"]?.lowercase()
+                val audioCodec = codecs?.let { c ->
+                    listOf("mp4a", "ac-3", "ec-3", "opus", "mp3", "flac").any { c.contains(it) }
+                }
+                variants.add(Variant(url, bw, height, a["AUDIO"], audioCodec))
                 children.add(url)
             } else if (l.startsWith("#EXT-X-MEDIA:")) {
                 val a = attrs(l)
@@ -598,9 +740,10 @@ object Hls {
      * Rewraps the downloaded file(s) as .mp4 without re-encoding. The first file supplies video
      * (and its own audio); any further files supply audio only. Returns false if it cannot.
      */
-    private fun mux(inputs: List<File>, output: File): Boolean {
+    private fun mux(inputs: List<File>, output: File, requireAudioFromLast: Boolean = false): Boolean {
         val extractors = ArrayList<MediaExtractor>()
         val maps = ArrayList<HashMap<Int, Int>>()
+        val aacRates = HashMap<Int, Int>() // muxer track id -> sample rate, for AAC tracks
         var mux: MediaMuxer? = null
         var started = false
         return try {
@@ -614,23 +757,43 @@ object Hls {
                 for (i in 0 until ex.trackCount) {
                     val f = ex.getTrackFormat(i)
                     val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
+                    if (mime == "audio/mp4a-latm") ensureAacConfig(f)
                     val wanted = if (n == 0) {
                         mime.startsWith("video/") || mime.startsWith("audio/")
                     } else {
                         mime.startsWith("audio/")
                     }
                     if (wanted) {
-                        map[i] = muxer.addTrack(f)
+                        val id = muxer.addTrack(f)
+                        map[i] = id
+                        if (mime == "audio/mp4a-latm") {
+                            aacRates[id] = if (f.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                            } else {
+                                44100
+                            }
+                        }
                         ex.selectTrack(i)
                     }
                 }
                 maps.add(map)
             }
-            if (maps.all { it.isEmpty() }) {
+            if (requireAudioFromLast && (maps.size < 2 || maps.last().isEmpty())) {
+                false
+            } else if (maps.all { it.isEmpty() }) {
                 false
             } else {
                 muxer.start()
                 started = true
+                // Transport streams start their clock at an arbitrary time (often ~10 s). Start every
+                // track at zero, otherwise strict players can delay or mute the audio.
+                var base = Long.MAX_VALUE
+                for (i in extractors.indices) {
+                    if (maps[i].isEmpty()) continue
+                    val t = extractors[i].sampleTime
+                    if (t in 0 until base) base = t
+                }
+                if (base == Long.MAX_VALUE) base = 0L
                 val buf = ByteBuffer.allocate(8 * 1024 * 1024)
                 val info = MediaCodec.BufferInfo()
                 while (true) {
@@ -655,14 +818,19 @@ object Hls {
                     }
                     info.offset = 0
                     info.size = n
-                    info.presentationTimeUs = ex.sampleTime
+                    info.presentationTimeUs = (ex.sampleTime - base).coerceAtLeast(0L)
                     info.flags = if ((ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
                         MediaCodec.BUFFER_FLAG_KEY_FRAME
                     } else {
                         0
                     }
                     val track = maps[pick][ex.sampleTrackIndex]
-                    if (track != null) muxer.writeSampleData(track, buf, info)
+                    if (track != null) {
+                        val rate = aacRates[track]
+                        if (rate == null || !writeAdtsFrames(muxer, track, buf, n, info, rate)) {
+                            muxer.writeSampleData(track, buf, info)
+                        }
+                    }
                     ex.advance()
                 }
                 true
