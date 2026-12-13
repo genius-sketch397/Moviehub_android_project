@@ -8,8 +8,11 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import android.os.Message
+import android.os.SystemClock
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -54,6 +57,12 @@ class BrowserActivity : AppCompatActivity() {
     private var promptOpen = false
     private var allowedOnce: String? = null
     private val declined = HashSet<String>()
+    private val blockedLinks = ArrayList<String>()
+    private var lastToastAt = 0L
+    private var dialogCount = 0
+
+    @Volatile
+    private var lastUserNavAt = 0L
 
     private class Detected(val key: String, val url: String, val referer: String?, val stream: Boolean) {
         @Volatile var info: Hls.StreamInfo? = null
@@ -101,6 +110,7 @@ class BrowserActivity : AppCompatActivity() {
         findViewById<ImageButton>(R.id.btnMore).setOnClickListener { showMenu(it) }
         btnVideos.setOnClickListener { showVideoList() }
 
+        AdBlocker.updateIfStale(applicationContext)
         setupWebView()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -122,7 +132,8 @@ class BrowserActivity : AppCompatActivity() {
             domStorageEnabled = true
             mediaPlaybackRequiresUserGesture = false
             setSupportMultipleWindows(true)
-            javaScriptCanOpenWindowsAutomatically = true
+            // Scripts can only open a window right after a real tap.
+            javaScriptCanOpenWindowsAutomatically = false
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             allowFileAccess = false
             userAgentString = userAgentString.replace("; wv", "")
@@ -131,6 +142,7 @@ class BrowserActivity : AppCompatActivity() {
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
         web.addJavascriptInterface(bridge, "MhBridge")
         web.addJavascriptInterface(Sniffer(), "MhSniff")
+        web.addJavascriptInterface(ShieldBridge(), "MhShield")
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             // Runs in every frame before the page's own scripts, so embedded players are covered too.
             WebViewCompat.addDocumentStartJavaScript(web, SNIFFER_JS, setOf("*"))
@@ -170,7 +182,7 @@ class BrowserActivity : AppCompatActivity() {
                 if (r.isForMainFrame) return null
                 if (!shield.isOn(pageSite)) return null
                 val host = r.url.host ?: return null
-                if (siteKey(host) != pageSite && AdBlocker.isBlocked(host)) {
+                if (siteKey(host) != pageSite && (AdBlocker.isBlocked(host) || AdBlocker.isAdUrl(r.url))) {
                     blocked.incrementAndGet()
                     return AdBlocker.emptyResponse()
                 }
@@ -188,7 +200,9 @@ class BrowserActivity : AppCompatActivity() {
                     urlText.text = host
                 }
                 blocked.set(0)
+                dialogCount = 0
                 updateShieldIcon()
+                if (shield.isOn(pageSite)) view?.evaluateJavascript(AdBlocker.COSMETIC_JS, null)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -214,12 +228,13 @@ class BrowserActivity : AppCompatActivity() {
                 val msg = resultMsg ?: return false
                 val transport = msg.obj as? WebView.WebViewTransport ?: return false
                 val temp = WebView(this@BrowserActivity)
+                val gesture = isUserGesture
                 var handled = false
                 fun handle(url: String?) {
                     if (handled || url.isNullOrBlank() || url == "about:blank") return
                     handled = true
                     temp.stopLoading()
-                    onPopupRequested(url)
+                    onPopupRequested(url, gesture)
                     temp.post { temp.destroy() }
                 }
                 temp.webViewClient = object : WebViewClient() {
@@ -239,35 +254,90 @@ class BrowserActivity : AppCompatActivity() {
                 msg.sendToTarget()
                 return true
             }
+
+            // Scam pages fire alert/confirm boxes in a loop: allow two, then drop the rest.
+            private fun tooMany(): Boolean = shield.isOn(pageSite) && ++dialogCount > 2
+
+            override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                if (tooMany()) {
+                    result?.cancel()
+                    return true
+                }
+                return super.onJsAlert(view, url, message, result)
+            }
+
+            override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                if (tooMany()) {
+                    result?.cancel()
+                    return true
+                }
+                return super.onJsConfirm(view, url, message, result)
+            }
+
+            override fun onJsPrompt(
+                view: WebView?,
+                url: String?,
+                message: String?,
+                defaultValue: String?,
+                result: JsPromptResult?
+            ): Boolean {
+                if (tooMany()) {
+                    result?.cancel()
+                    return true
+                }
+                return super.onJsPrompt(view, url, message, defaultValue, result)
+            }
+
+            // "Are you sure you want to leave?" traps: always let the person leave.
+            override fun onJsBeforeUnload(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                if (shield.isOn(pageSite)) {
+                    result?.confirm()
+                    return true
+                }
+                return super.onJsBeforeUnload(view, url, message, result)
+            }
         }
         web.webChromeClient = chrome
     }
 
-    /** Decides whether a navigation is allowed, blocked, or needs the person's OK. */
+    /** Decides whether a navigation is allowed or silently blocked (and logged under "Blocked links"). */
     private fun handleNavigation(view: WebView, request: WebResourceRequest): Boolean {
         val uri = request.url
         val scheme = uri.scheme?.lowercase() ?: return false
+        val now = SystemClock.elapsedRealtime()
 
         if (scheme == "http" || scheme == "https") {
             if (!request.isForMainFrame) return false
             val url = uri.toString()
             if (allowedOnce == url) {
                 allowedOnce = null
+                lastUserNavAt = now
                 return false
             }
             if (!shield.isOn(pageSite)) return false
 
             val current = view.url
             if (current.isNullOrBlank() || current.startsWith("about:")) return false
-            val currentSite = siteKey(Uri.parse(current).host)
-            val targetSite = siteKey(uri.host)
-            if (currentSite == targetSite) return false
-
-            // A real tap on a link is fine. Redirects and scripted jumps are not.
-            if (request.hasGesture() && !request.isRedirect) return false
-
-            if (url in declined) return true
-            askToOpen(url, uri.host ?: url, R.string.redirect_title, R.string.redirect_msg)
+            val sameSite = siteKey(Uri.parse(current).host) == siteKey(uri.host)
+            if (sameSite) {
+                if (request.hasGesture()) lastUserNavAt = now
+                return false
+            }
+            // Known ad / redirect domains never get through, tap or not.
+            if (AdBlocker.isBlocked(uri.host) || AdBlocker.isAdUrl(uri)) {
+                noteBlocked(url, false)
+                return true
+            }
+            if (request.method != "GET") return false
+            // A tap on a real link is fine. A tap on a blank area that jumps to another site is the
+            // classic invisible-overlay redirect, so only anchors count.
+            if (request.hasGesture() && !request.isRedirect && tappedLink(view)) {
+                lastUserNavAt = now
+                return false
+            }
+            // Server redirects that follow a real tap a moment ago (logins, mirror sites) are fine.
+            if (request.isRedirect && now - lastUserNavAt < 8000) return false
+            noteBlocked(url, false)
             return true
         }
 
@@ -277,23 +347,95 @@ class BrowserActivity : AppCompatActivity() {
         if (scheme == "file" || scheme == "content") return true
 
         // intent:, market:, tel:, mailto: and other app links
-        val direct = !shield.isOn(pageSite) ||
-            (request.hasGesture() && (scheme == "tel" || scheme == "mailto" || scheme == "sms"))
-        if (direct) {
+        if (!shield.isOn(pageSite)) {
             openOtherApp(uri.toString())
-        } else {
+        } else if (request.hasGesture() && (scheme == "tel" || scheme == "mailto" || scheme == "sms")) {
+            openOtherApp(uri.toString())
+        } else if (request.hasGesture() && tappedLink(view)) {
             askToOpenApp(uri.toString())
+        } else {
+            blocked.incrementAndGet() // app-opening pages the person did not ask for
         }
         return true
     }
 
-    private fun onPopupRequested(url: String) {
+    private fun tappedLink(view: WebView): Boolean {
+        val type = view.hitTestResult.type
+        return type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
+            type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+    }
+
+    private fun onPopupRequested(url: String, gesture: Boolean) {
         val host = Uri.parse(url).host
         if (!shield.isOn(pageSite) || siteKey(host) == pageSite) {
             allowedOnce = url
             web.loadUrl(url)
-        } else if (url !in declined) {
-            askToOpen(url, host ?: url, R.string.popup_title, R.string.popup_msg)
+        } else {
+            // Pop-ups to other sites are blocked whether or not a tap started them: the tap is
+            // usually an invisible ad layer. Anything wanted can be opened from "Blocked links".
+            noteBlocked(url, true)
+        }
+    }
+
+    /** Remembers what was blocked and tells the person once in a while, without a dialog. */
+    private fun noteBlocked(url: String, popup: Boolean) {
+        blocked.incrementAndGet()
+        synchronized(blockedLinks) {
+            blockedLinks.remove(url)
+            blockedLinks.add(0, url)
+            while (blockedLinks.size > 15) blockedLinks.removeAt(blockedLinks.size - 1)
+        }
+        runOnUiThread {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastToastAt > 2500) {
+                lastToastAt = now
+                val host = Uri.parse(url).host ?: url
+                Toast.makeText(
+                    this,
+                    getString(if (popup) R.string.popup_blocked_toast else R.string.redirect_blocked_toast, host),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    private fun showBlockedLinks() {
+        val list = synchronized(blockedLinks) { ArrayList(blockedLinks) }
+        if (list.isEmpty()) {
+            Toast.makeText(this, R.string.blocked_none, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = list.map { Uri.parse(it).host ?: it }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.blocked_title)
+            .setItems(labels) { _, i ->
+                allowedOnce = list[i]
+                web.loadUrl(list[i])
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun updateBlockList() {
+        Toast.makeText(this, R.string.list_updating, Toast.LENGTH_SHORT).show()
+        val app = applicationContext
+        Thread {
+            val n = AdBlocker.update(app)
+            runOnUiThread {
+                Toast.makeText(
+                    this,
+                    if (n > 0) getString(R.string.list_updated, n) else getString(R.string.list_update_failed),
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }.start()
+    }
+
+    /** Lets the in-page shield script report what it removed. */
+    private inner class ShieldBridge {
+        @JavascriptInterface
+        fun hit() {
+            blocked.incrementAndGet()
         }
     }
 
@@ -537,6 +679,14 @@ class BrowserActivity : AppCompatActivity() {
                 }
                 R.id.action_copy -> {
                     copyLink()
+                    true
+                }
+                R.id.action_blocked -> {
+                    showBlockedLinks()
+                    true
+                }
+                R.id.action_update_list -> {
+                    updateBlockList()
                     true
                 }
                 else -> false
