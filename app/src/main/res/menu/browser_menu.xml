@@ -15,4 +15,10 @@
     <item
         android:id="@+id/action_copy"
         android:title="@string/menu_copy" />
+    <item
+        android:id="@+id/action_blocked"
+        android:title="@string/menu_blocked" />
+    <item
+        android:id="@+id/action_update_list"
+        android:title="@string/menu_update_list" />
 </menu>
