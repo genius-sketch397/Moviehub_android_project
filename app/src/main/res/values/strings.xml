@@ -56,4 +56,13 @@
     <string name="dl_failed_hint_1dm">You can send this link to 1DM+, or open the page in your browser.</string>
     <string name="videos_hint">Long-press a video to send it to 1DM+</string>
     <string name="dismiss">Dismiss</string>
+    <string name="popup_blocked_toast">Blocked a pop-up to %1$s. Menu \u25B8 Blocked links to open it.</string>
+    <string name="redirect_blocked_toast">Blocked a redirect to %1$s. Menu \u25B8 Blocked links to open it.</string>
+    <string name="menu_blocked">Blocked links</string>
+    <string name="blocked_title">Blocked links (tap to open)</string>
+    <string name="blocked_none">Nothing blocked on this page.</string>
+    <string name="menu_update_list">Update ad block list</string>
+    <string name="list_updating">Updating the block list…</string>
+    <string name="list_updated">Block list updated: %1$d domains.</string>
+    <string name="list_update_failed">Could not update the block list. Check your connection.</string>
 </resources>
