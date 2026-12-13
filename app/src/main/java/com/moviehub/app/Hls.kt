@@ -184,8 +184,11 @@ object Hls {
             url = best.url
             val group = best.audioGroup
             if (group != null) {
-                val list = master.audio[group]
-                audioUrl = (list?.firstOrNull { it.isDefault } ?: list?.firstOrNull())?.url
+                val list = master.audio[group].orEmpty()
+                audioUrls = list
+                    .sortedByDescending { it.isDefault }
+                    .map { it.url }
+                    .distinct()
             }
             text = clean(fetchText(url, ua, referer))
             if (!text.startsWith("#EXTM3U")) throw Unsupported("This is not a valid playlist.")
