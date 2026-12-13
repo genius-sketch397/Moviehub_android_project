@@ -174,7 +174,7 @@ object Hls {
         var text = clean(fetchText(url, ua, referer))
         if (!text.startsWith("#EXTM3U")) throw Unsupported("This is not a valid playlist.")
 
-        var audioUrl: String? = null
+        var audioUrls: List<String> = emptyList()
         if (text.contains("#EXT-X-STREAM-INF")) {
             val master = parseMaster(text, url)
             if (master.variants.isEmpty()) throw Unsupported("No video found in this playlist.")
@@ -196,16 +196,21 @@ object Hls {
         if (video.segs.isEmpty()) throw Unsupported("No video segments found.")
 
         var audio: Media? = null
-        if (audioUrl != null && audioUrl != url) {
+        for (audioUrl in audioUrls) {
+            if (audioUrl == url) continue
             try {
-                val a = parseMedia(clean(fetchText(audioUrl, ua, referer)), audioUrl)
-                if (a.ended && a.segs.isNotEmpty()) audio = a
+                val candidate = parseMedia(clean(fetchText(audioUrl, ua, referer)), audioUrl)
+                if (candidate.ended && candidate.segs.isNotEmpty()) {
+                    audio = candidate
+                    break
+                }
             } catch (e: Unsupported) {
-                throw e
+                // This rendition cannot be used; try another advertised audio rendition.
             } catch (e: IOException) {
-                audio = null // the video still downloads without its separate audio
+                // This rendition may be stale or unavailable; try another one.
             }
         }
+        // If no separate rendition works, continue with the video's own audio, if present.
 
         val dir = Downloads.dir(ctx)
         if (dir.usableSpace < 100L * 1024 * 1024) throw Unsupported("Not enough free storage on the phone.")
