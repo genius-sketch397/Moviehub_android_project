@@ -1,6 +1,7 @@
 package com.moviehub.app
 
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -79,6 +80,7 @@ class DownloadsActivity : AppCompatActivity() {
             }
         }
         findViewById<View>(R.id.selRename).setOnClickListener { selectedFiles().singleOrNull()?.let { promptRename(it) } }
+        findViewById<View>(R.id.selSave).setOnClickListener { saveMany(selectedFiles()) }
         findViewById<View>(R.id.selShare).setOnClickListener { shareMany(selectedFiles()) }
         findViewById<View>(R.id.selDelete).setOnClickListener { confirmDeleteMany(selectedFiles()) }
         onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
@@ -144,6 +146,22 @@ class DownloadsActivity : AppCompatActivity() {
             .show()
     }
 
+    /** Copies the selected files to the phone's Downloads/Movie Hub folder (in the background). */
+    private fun saveMany(list: List<File>) {
+        if (list.isEmpty()) return
+        Toast.makeText(this, R.string.dl_saving, Toast.LENGTH_LONG).show()
+        val app = applicationContext
+        Thread {
+            var ok = 0
+            for (f in list) if (Downloads.exportCopy(app, f)) ok++
+            runOnUiThread {
+                val msg = if (Build.VERSION.SDK_INT < 29) getString(R.string.dl_copy_failed)
+                else getString(R.string.dl_saved_n, ok, list.size)
+                Toast.makeText(app, msg, Toast.LENGTH_LONG).show()
+            }
+        }.start()
+    }
+
     private fun shareMany(list: List<File>) {
         if (list.isEmpty()) return
         try {
@@ -195,6 +213,16 @@ class DownloadsActivity : AppCompatActivity() {
         val progress = findViewById<ProgressBar>(R.id.activeProgress)
         val info = findViewById<TextView>(R.id.activeInfo)
         val button = findViewById<Button>(R.id.activeButton)
+        val clear = findViewById<Button>(R.id.activeClear)
+        val waiting = Downloads.waitingLabels()
+        val queueNote = if (waiting.isEmpty()) "" else
+            "\n" + getString(R.string.dl_queue_waiting, waiting.joinToString(", "))
+        clear.visibility = if (waiting.isEmpty()) View.GONE else View.VISIBLE
+        clear.setOnClickListener {
+            Downloads.clearQueue()
+            updateActiveBar()
+        }
+        val file = if (HlsState.active) null else Downloads.progress(this)
         if (HlsState.active) {
             wasActive = true
             bar.visibility = View.VISIBLE
@@ -204,13 +232,36 @@ class DownloadsActivity : AppCompatActivity() {
             progress.isIndeterminate = total == 0
             progress.max = if (total > 0) total else 1
             progress.progress = HlsState.done
-            info.text = if (total > 0) {
-                HlsState.phase + ": " + HlsState.done + " / " + total
+            info.text = (if (total > 0) {
+                HlsState.phase + ": " + HlsState.done + " / " + total + "  (" + (HlsState.done * 100 / total) + "%)"
             } else {
                 HlsState.phase
-            }
+            }) + queueNote
             button.text = getString(R.string.cancel)
             button.setOnClickListener { HlsState.cancel = true }
+        } else if (file != null) {
+            wasActive = true
+            bar.visibility = View.VISIBLE
+            title.text = getString(R.string.dl_active_title, file.name)
+            progress.visibility = View.VISIBLE
+            if (file.total > 0) {
+                progress.isIndeterminate = false
+                progress.max = 1000
+                progress.progress = (file.done * 1000 / file.total).toInt().coerceIn(0, 1000)
+                info.text = (file.done * 100 / file.total).toString() + "%  -  " +
+                    Formatter.formatShortFileSize(this, file.done) + " / " +
+                    Formatter.formatShortFileSize(this, file.total) + queueNote
+            } else {
+                progress.isIndeterminate = true
+                info.text = (if (file.waitingNetwork) getString(R.string.dl_waiting_network)
+                else Formatter.formatShortFileSize(this, file.done)) + queueNote
+            }
+            button.text = getString(R.string.cancel)
+            button.setOnClickListener {
+                Downloads.cancelCurrent(this)
+                updateActiveBar()
+                refresh()
+            }
         } else {
             if (wasActive) {
                 wasActive = false
@@ -236,7 +287,10 @@ class DownloadsActivity : AppCompatActivity() {
     private fun refresh() {
         files.clear()
         val found = Downloads.dir(this).listFiles()
-            ?.filter { it.isFile && !it.name.endsWith(".tmp") && !it.name.endsWith(".part") }
+            ?.filter {
+                it.isFile && !it.name.endsWith(".tmp") && !it.name.endsWith(".part") &&
+                    it.name != Downloads.activeFileName
+            }
             ?.sortedByDescending { it.lastModified() }
             ?: emptyList()
         files.addAll(found)

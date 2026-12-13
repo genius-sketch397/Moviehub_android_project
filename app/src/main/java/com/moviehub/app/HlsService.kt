@@ -43,9 +43,12 @@ class HlsService : Service() {
         }
 
         val service = this
+        val gen = ++generation
         val handler = Handler(Looper.getMainLooper())
         handler.post(object : Runnable {
             override fun run() {
+                if (gen != generation) return
+                builder.setContentTitle(HlsState.name.ifEmpty { name })
                 if (HlsState.active) {
                     val total = HlsState.total
                     if (total > 0) {
@@ -86,6 +89,9 @@ class HlsService : Service() {
         private const val NOTIF_ID = 4242
         private const val EXTRA_NAME = "name"
 
+        @Volatile
+        private var generation = 0
+
         /** Set by the browser while it is on screen: (message, stream url, referer, user agent). */
         @Volatile
         var failureListener: ((String, String, String?, String?) -> Unit)? = null
@@ -105,11 +111,17 @@ class HlsService : Service() {
             maxHeight: Int = Int.MAX_VALUE
         ) {
             val app = ctx.applicationContext
-            val busy = HlsState.active && System.currentTimeMillis() - HlsState.lastBeat < 90_000L
-            if (busy) {
-                Toast.makeText(app, R.string.hls_busy, Toast.LENGTH_LONG).show()
-                return
-            }
+            Downloads.submit(app, name) { begin(app, url, referer, ua, name, maxHeight) }
+        }
+
+        private fun begin(
+            app: Context,
+            url: String,
+            referer: String?,
+            ua: String?,
+            name: String,
+            maxHeight: Int
+        ) {
             HlsState.begin(name)
 
             // The download itself: plain background thread, independent of the service.
@@ -126,6 +138,7 @@ class HlsService : Service() {
                 }
                 HlsState.finish(message)
                 val retry = HlsState.failedUrl
+                Downloads.jobFinished()
                 Handler(Looper.getMainLooper()).post {
                     val listener = failureListener
                     if (retry != null && listener != null) {
@@ -145,7 +158,9 @@ class HlsService : Service() {
             } catch (e: Exception) {
                 // Progress is still shown under Downloads.
             }
-            Toast.makeText(app, R.string.hls_started, Toast.LENGTH_LONG).show()
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(app, R.string.hls_started, Toast.LENGTH_LONG).show()
+            }
         }
     }
 }

@@ -37,6 +37,102 @@ object Downloads {
 
     private val pending = ConcurrentHashMap<Long, Pending>()
 
+    // ---- One download at a time: later ones wait in a queue and start by themselves. ----
+    private class Job(val label: String, val begin: () -> Unit)
+
+    private val lock = Any()
+    private val waiting = java.util.ArrayDeque<Job>()
+    private var current: Job? = null
+
+    /** Name of the file the Download Manager is writing right now (hidden from the list). */
+    @Volatile var activeFileName: String? = null
+    @Volatile private var activeDmId = -1L
+    @Volatile private var httpMode = false
+    @Volatile private var httpDone = 0L
+    @Volatile private var httpTotal = 0L
+    @Volatile private var cancelled = false
+
+    class Progress(val name: String, val done: Long, val total: Long, val waitingNetwork: Boolean)
+
+    /** Starts the job now if nothing is running, otherwise puts it at the back of the queue. */
+    fun submit(ctx: Context, label: String, begin: () -> Unit) {
+        val job = Job(label, begin)
+        var ahead = -1
+        synchronized(lock) {
+            if (current == null) current = job else {
+                waiting.addLast(job)
+                ahead = waiting.size
+            }
+        }
+        if (ahead < 0) run(job) else toast(ctx, ctx.getString(R.string.dl_queued, label, ahead))
+    }
+
+    private fun run(job: Job) {
+        cancelled = false
+        try {
+            job.begin()
+        } catch (e: Exception) {
+            jobFinished()
+        }
+    }
+
+    /** Must be called exactly once when the running job ends (done, failed or cancelled). */
+    fun jobFinished() {
+        activeFileName = null
+        activeDmId = -1L
+        httpMode = false
+        val next = synchronized(lock) {
+            current = waiting.pollFirst()
+            current
+        }
+        if (next != null) run(next)
+    }
+
+    fun waitingLabels(): List<String> = synchronized(lock) { waiting.map { it.label } }
+
+    fun clearQueue() {
+        synchronized(lock) { waiting.clear() }
+    }
+
+    /** Progress of the file download that is running now (null when it is a stream or nothing runs). */
+    fun progress(ctx: Context): Progress? {
+        val name = activeFileName ?: return null
+        if (httpMode) return Progress(name, httpDone, httpTotal, false)
+        val id = activeDmId
+        if (id < 0) return null
+        val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        dm.query(DownloadManager.Query().setFilterById(id))?.use { c ->
+            if (c.moveToFirst()) {
+                val done = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
+                val total = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
+                val status = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
+                val waitingNet = status == DownloadManager.STATUS_PENDING || status == DownloadManager.STATUS_PAUSED
+                return Progress(name, done, total, waitingNet && done == 0L)
+            }
+        }
+        return Progress(name, 0L, -1L, true)
+    }
+
+    /** Stops the running file download (streams are cancelled through HlsState). */
+    fun cancelCurrent(ctx: Context) {
+        if (HlsState.active) {
+            HlsState.cancel = true
+            return
+        }
+        if (httpMode) {
+            cancelled = true
+            return
+        }
+        val id = activeDmId
+        if (id >= 0) {
+            pending.remove(id)
+            val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            dm.remove(id)
+            activeFileName?.let { File(dir(ctx), it).delete() }
+            jobFinished()
+        }
+    }
+
     /** Set by the in-app browser while it is on screen, so a failure can offer "open in browser". */
     @Volatile
     var failureListener: ((String, String?, String, String?) -> Unit)? = null
@@ -72,10 +168,23 @@ object Downloads {
         }
         if (status == DownloadManager.STATUS_SUCCESSFUL) {
             toast(ctx, "Download finished: " + p.name)
+            jobFinished()
             return
         }
         toast(ctx, "Download Manager failed (" + describe(reason) + "). Trying again inside the app...")
-        Thread { httpDownload(ctx, p) }.start()
+        dm.remove(id)
+        File(dir(ctx), p.name).delete()
+        httpMode = true
+        httpDone = 0L
+        httpTotal = 0L
+        activeDmId = -1L
+        Thread {
+            try {
+                httpDownload(ctx, p)
+            } finally {
+                jobFinished()
+            }
+        }.start()
     }
 
     /** Second attempt: the app downloads the file itself with the page's cookies and referer. */
@@ -110,8 +219,18 @@ object Downloads {
                 val finalName = uniqueName(dir, p.name)
                 val tmp = File(dir, "$finalName.part")
                 part = tmp
+                httpTotal = c.contentLengthLong
+                val buf = ByteArray(65536)
                 c.inputStream.use { input ->
-                    tmp.outputStream().use { out -> input.copyTo(out, 65536) }
+                    tmp.outputStream().use { out ->
+                        while (true) {
+                            if (cancelled) throw IOException("cancelled")
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            httpDone += n
+                        }
+                    }
                 }
                 tmp.renameTo(File(dir, finalName))
                 toast(ctx, "Download finished: $finalName")
@@ -119,6 +238,7 @@ object Downloads {
             }
         } catch (e: Exception) {
             part?.delete()
+            if (cancelled) return
             val msg = "The site refused the download (" + (e.message ?: "unknown error") + ")."
             val listener = failureListener
             if (listener != null) {
@@ -187,6 +307,15 @@ object Downloads {
         try {
             val guessed = sanitize(URLUtil.guessFileName(url, contentDisposition, mime))
             val base = if (customName.isNullOrBlank()) guessed else withExtension(sanitize(customName), guessed)
+            val app = ctx.applicationContext
+            submit(app, base) { startDm(app, url, userAgent, mime, referer, base) }
+        } catch (e: Exception) {
+            Toast.makeText(ctx, "Download failed: " + (e.message ?: "unknown error"), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun startDm(ctx: Context, url: String, userAgent: String?, mime: String?, referer: String?, base: String) {
+        try {
             val name = uniqueName(dir(ctx), base)
             val req = DownloadManager.Request(Uri.parse(url))
             if (!mime.isNullOrBlank()) req.setMimeType(mime)
@@ -197,11 +326,15 @@ object Downloads {
             req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             req.setDestinationInExternalFilesDir(ctx, Environment.DIRECTORY_DOWNLOADS, name)
             val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            activeFileName = name
+            httpMode = false
             val id = dm.enqueue(req)
             pending[id] = Pending(url, userAgent, mime, referer, name)
-            Toast.makeText(ctx, "Downloading $name (see Downloads in the menu)", Toast.LENGTH_SHORT).show()
+            activeDmId = id
+            toast(ctx, "Downloading $name (see Downloads in the menu)")
         } catch (e: Exception) {
-            Toast.makeText(ctx, "Download failed: " + (e.message ?: "unknown error"), Toast.LENGTH_LONG).show()
+            toast(ctx, "Download failed: " + (e.message ?: "unknown error"))
+            jobFinished()
         }
     }
 

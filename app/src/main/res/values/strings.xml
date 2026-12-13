@@ -79,4 +79,12 @@
     <string name="player_back10">Back 10 seconds</string>
     <string name="player_fwd10">Forward 10 seconds</string>
     <string name="player_play_pause">Play or pause</string>
+    <string name="dl_queued">Added to queue: %1$s (%2$d waiting). It starts when the current download ends.</string>
+    <string name="dl_queue_waiting">Waiting: %1$s</string>
+    <string name="dl_clear_queue">Clear queue</string>
+    <string name="dl_active_title">Downloading: %1$s</string>
+    <string name="dl_waiting_network">Starting or waiting for network…</string>
+    <string name="dl_save">Save</string>
+    <string name="dl_saving">Saving to Downloads/Movie Hub…</string>
+    <string name="dl_saved_n">Saved %1$d of %2$d to Downloads/Movie Hub</string>
 </resources>
