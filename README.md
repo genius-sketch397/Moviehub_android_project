@@ -1,29 +1,32 @@
 # Movie Hub (Android Studio project)
 
-## Build an APK with GitHub Actions
-1. Open the **Actions** tab in this repository.
-2. Select **Build APK**.
-3. For a manual build, tap **Run workflow** and select the `main` branch.
-4. When the run finishes successfully, open it and download the **MovieHub-debug-apk** artifact.
+## Build and run
+1. Install Android Studio: https://developer.android.com/studio
+2. File > Open, choose this MovieHub folder, wait for the Gradle sync to finish
+   (the first sync downloads Gradle and the Android SDK pieces, so it needs internet).
+   If Android Studio offers to upgrade the Android Gradle plugin, you can accept or ignore it.
+3. Plug in your phone (USB debugging on) or start an emulator, then press the green Run button.
+4. To make an APK: Build > Build Bundle(s) / APK(s) > Build APK(s).
 
-The workflow installs JDK 17 and Android SDK 34, installs the official Gradle 8.7 wrapper files,
-then builds the debug APK with `./gradlew assembleDebug`.
+## Where things are
+- app/src/main/assets/www/index.html   your Movie Hub page (replace this file to update the app)
+- app/src/main/assets/adblock/hosts.txt   ad and tracker domains (add one domain per line)
+- BrowserActivity.kt   the in-app browser: shield, redirect/pop-up prompts, external-browser menu
+- MainActivity.kt      hosts your HTML and sends every outside link to the in-app browser
+- Hls.kt / HlsService.kt   saves plain (unencrypted) HLS streams
+- Downloads.kt / DownloadsActivity.kt   downloads are stored inside the app and listed under "Downloads"
 
-## Build locally
-1. Install Android Studio and open this project.
-2. Or, from the project folder, run `sh get-wrapper.sh` once. The script downloads the official
-   Gradle 8.7 wrapper scripts and JAR, verifies the JAR's SHA-256 checksum, and installs them.
-3. Run `./gradlew assembleDebug` (or `gradlew.bat assembleDebug` on Windows).
+## Latest changes
+- Video list: numbered, with file size and length, so you can tell videos apart. Tap one for
+  Download / Preview (play in app) / Send to 1DM+. Preview is the sure way to know which is episode 1 or 2.
+- Download asks for a name first (for example "Episode 1"), so files are not saved as random codes.
+- Downloads: long-press to select one or many (Select all, Rename, Share, Delete). Single tap also has Rename.
+- Player: -10s / +10s buttons, double-tap left or right side to jump 10s, seek bar, play/pause.
 
-The first build needs internet to download Gradle, Android SDK components, and dependencies.
-The Gradle distribution checksum is pinned in `gradle/wrapper/gradle-wrapper.properties`.
+## Notes
+- Saved Favourites links, the Favourites password and playlists from the old HTML-to-APK app
+  do not carry over. This app has its own storage.
+- Shield is per site. Tap the shield in the browser bar to turn it off for that site, tap again to turn it back on.
 
-## Project structure
-- `app/src/main/assets/www/index.html` — Movie Hub web app
-- `app/src/main/assets/adblock/hosts.txt` — ad/tracker block list
-- `app/src/main/java/com/moviehub/app/` — Android Kotlin source
-- `app/src/main/res/` — layouts, icons, menus, and values
-- `.github/workflows/build.yml` — automatic APK build workflow
-
-The APK is a debug build. It can be installed for testing; a release APK should be
-signed separately before distribution.
+## Build
+The Gradle wrapper (Gradle 8.7) is included: `./gradlew assembleDebug`
