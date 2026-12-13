@@ -28,6 +28,10 @@
   MB so far, plus what is waiting (Cancel / Clear queue buttons).
 - Long-press select now has Save (copies the files to the phone's Downloads/Movie Hub folder).
 
+- "AdultZone" is now called **Favourites** everywhere (your saved links are kept).
+- **Video Downloader** is now a section like Favourites: a source picker, Manage Video Downloader Links
+  (add, edit, delete, choose default), and a default SnapWC link. Both sections keep the same password.
+
 ## Notes
 - Saved Favourites links, the Favourites password and playlists from the old HTML-to-APK app
   do not carry over. This app has its own storage.
