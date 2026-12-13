@@ -23,6 +23,11 @@
 - Downloads: long-press to select one or many (Select all, Rename, Share, Delete). Single tap also has Rename.
 - Player: -10s / +10s buttons, double-tap left or right side to jump 10s, seek bar, play/pause.
 
+- Downloads run one at a time. Start another and it joins a queue and starts by itself when the
+  current one finishes. The Downloads screen shows the running file with a progress bar, percent and
+  MB so far, plus what is waiting (Cancel / Clear queue buttons).
+- Long-press select now has Save (copies the files to the phone's Downloads/Movie Hub folder).
+
 ## Notes
 - Saved Favourites links, the Favourites password and playlists from the old HTML-to-APK app
   do not carry over. This app has its own storage.
