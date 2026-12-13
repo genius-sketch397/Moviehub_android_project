@@ -242,7 +242,7 @@ body.provider-mode.has-source-picker .site-view{top:calc(112px + var(--top))}
  <button class="ni" data-page="TV Shows"><svg><use href="#i-tv"/></svg>TV Shows</button>
  <button class="ni" data-page="Anime"><svg><use href="#i-star"/></svg>Anime</button>
  <button class="ni" data-page="AdultZone"><svg><use href="#i-lock"/></svg>Favourites</button>
- <button class="ni" type="button" data-fav-link="https://snapwc.com/"><svg><use href="#i-cloud"/></svg>Video Downloader</button>
+ <button class="ni" data-page="VideoDownloader"><svg><use href="#i-cloud"/></svg>Video Downloader</button>
  <button class="ni" type="button" data-native="downloads"><svg><use href="#i-list"/></svg>Downloads</button>
  <div class="gl">Live TV</div>
  <button class="ni" data-page="Live TV Main"><svg><use href="#i-live"/></svg>Live TV Main</button>
@@ -298,9 +298,10 @@ function randomSalt(){const b=new Uint8Array(16);crypto.getRandomValues(b);retur
 function adultAccessPrompt(){const rec=readAdultLock();if(!rec){openSheet(`<h2>Create Favourites password</h2><p>Create a password to lock this section. Letters, numbers, full stops, commas and other characters are accepted.</p><div style="display:block;width:100%"><input id="adultPass1" type="password" autocomplete="new-password" placeholder="Create password" style="width:100%;padding:13px;border-radius:12px;border:1px solid var(--stroke);background:var(--glass2);color:var(--text);font:inherit"></div><input id="adultPass2" type="password" autocomplete="new-password" placeholder="Confirm password" style="width:100%;margin-top:9px;padding:13px;border-radius:12px;border:1px solid var(--stroke);background:var(--glass2);color:var(--text);font:inherit"><button class="btn primary" id="adultCreate" style="width:100%;margin-top:12px">Create password</button>`);$('adultCreate').onclick=async()=>{const a=$('adultPass1').value,b=$('adultPass2').value;if(!a)return toast('Enter a password');if(a.length>1024)return toast('Password is too long (maximum 1024 characters)');if(a!==b)return toast('Passwords do not match');try{const salt=randomSalt(),hash=await hashAdultPassword(a,salt);localStorage.setItem(adultLockKey,JSON.stringify({salt,hash}));closeSheet();adultUnlocked=true;enterAdultZone()}catch(e){toast(e.message)}};return}
  openSheet(`<h2>Favourites locked</h2><p>Enter your password to continue.</p><input id="adultUnlockPass" type="password" autocomplete="current-password" placeholder="Password" style="width:100%;padding:13px;border-radius:12px;border:1px solid var(--stroke);background:var(--glass2);color:var(--text);font:inherit"><button class="btn primary" id="adultUnlock" style="width:100%;margin-top:12px">Unlock</button>`);$('adultUnlock').onclick=async()=>{try{if(await verifyAdultPassword($('adultUnlockPass').value)){closeSheet();adultUnlocked=true;enterAdultZone()}else toast('Incorrect password')}catch(e){toast(e.message)}}}
 let afterAdultUnlock=null;
+let pendingLockedPage='AdultZone';
 function enterAdultZone(){
  if(afterAdultUnlock){const f=afterAdultUnlock;afterAdultUnlock=null;adultUnlocked=false;f();return}
- setPage('AdultZone',true)}
+ setPage(pendingLockedPage,true)}
 function favLinkEntry(url){
  const go=()=>location.assign(url);
  if(adultUnlocked){go();return}
@@ -315,12 +316,19 @@ const PROVIDER_LINKS={
  liveTvExtra:'https://m.youtube.com/results?sp=mAEA&search_query=+live+tv+extra'
 };
 const SOURCE_CATEGORIES=['Movies','Anime','TV Shows','Live TV Main','Live TV Extra'];
-const ALL_SOURCE_CATEGORIES=[...SOURCE_CATEGORIES,'AdultZone'];
+const LOCKED=['AdultZone','VideoDownloader'];
+const LOCK_LABEL={AdultZone:'Favourites',VideoDownloader:'Video Downloader'};
+const MANAGE_PAGE={AdultZone:'Manage Adult Sources',VideoDownloader:'Manage Downloader Sources'};
+const MANAGE_OF={'Manage Adult Sources':'AdultZone','Manage Downloader Sources':'VideoDownloader'};
+const catLabel=c=>LOCK_LABEL[c]||c;
+const ALL_SOURCE_CATEGORIES=[...SOURCE_CATEGORIES,'AdultZone','VideoDownloader'];
 const DEFAULT_SOURCE_NAMES={'Movies':'Cinejoy','Anime':'AnimeFlix','TV Shows':'YouTube TV Shows','Live TV Main':'YouTube Live TV','Live TV Extra':'YouTube Live TV Extra'};
 const SOURCE_DEFAULT_URL={'Movies':PROVIDER_LINKS.cinejoy,'Anime':PROVIDER_LINKS.animeflix,'TV Shows':PROVIDER_LINKS.tvShows,'Live TV Main':PROVIDER_LINKS.liveTv,'Live TV Extra':PROVIDER_LINKS.liveTvExtra};
 let sourceLists=store.get('sourceLists',null);
 if(!sourceLists){sourceLists={};for(const cat of SOURCE_CATEGORIES)sourceLists[cat]=[{id:cat+'-default',name:DEFAULT_SOURCE_NAMES[cat],url:SOURCE_DEFAULT_URL[cat]}];sourceLists.AdultZone=[];store.set('sourceLists',sourceLists)}
 sourceLists.AdultZone=(sourceLists.AdultZone||[]).filter(x=>x&&x.url);
+if(sourceLists.VideoDownloader===undefined){sourceLists.VideoDownloader=[{id:'vd-snapwc',name:'SnapWC',url:'https://snapwc.com/'}];store.set('sourceLists',sourceLists)}
+sourceLists.VideoDownloader=(sourceLists.VideoDownloader||[]).filter(x=>x&&x.url);
 let activeSources=store.get('activeSources',{});
 function saveSources(){store.set('sourceLists',sourceLists);store.set('activeSources',activeSources)}
 function sourceFor(cat){const arr=sourceLists[cat]||[];return arr.find(x=>x.id===activeSources[cat])||arr[0]||null}
@@ -349,7 +357,7 @@ function visible(){
  let list=items.filter(x=>{
   if(state.page==='Movies'&&x.category!=='Movies')return false;
   if(state.page==='Anime'&&x.category!=='Anime')return false;
-  if(state.page==='AdultZone')return false;
+  if(LOCKED.includes(state.page))return false;
   if(state.page==='Favorites'&&!state.fav.has(x.title))return false;
   if(state.page==='Watched'&&!state.seen.has(x.title))return false;
   if(state.hideSeen&&state.page!=='Watched'&&state.seen.has(x.title))return false;
@@ -362,7 +370,7 @@ function visible(){
 
 function emptyMsg(){
  if(pending[state.page])return['Unavailable','This section is not available.','lock'];
- if(state.page==='AdultZone')return['No sources yet','Add your first Favourites link using Manage Favourites Links.','lock'];
+ if(LOCKED.includes(state.page))return['No sources yet','Add your first '+catLabel(state.page)+' link using Manage '+catLabel(state.page)+' Links.','lock'];
  if(state.page==='Favorites')return['No favorites yet','Tap the heart on any title to save it here.','heart'];
  if(state.page==='Watched')return['Nothing watched yet','Mark titles as watched from their details.','eye'];
  if(state.page==='Anime')return['No anime yet','Anime sources will appear here when you add your links.','star'];
@@ -404,19 +412,20 @@ function showPlaylistFrame(ch){
  const f=$('siteFrame');f.removeAttribute('sandbox');f.src=ch.url;f.dataset.loadedUrl=ch.url;syncNav()
 }
 
-function renderSourcesPage(adultOnly=false){
+function renderSourcesPage(lockedCat=null){
+ const adultOnly=!!lockedCat;
  const g=$('grid');$('siteView').hidden=true;document.body.classList.remove('provider-mode');$('tabs').style.display='none';$('hero').style.display='none';$('secTitle').parentElement.style.display='';$('searchBtn').style.display='none';$('filterBtn').style.display='none';g.style.display='block';
- $('brand').innerHTML=adultOnly?'Favourites <em>Links</em>':'Manage <em>Sources</em>';$('secTitle').textContent=adultOnly?'Manage Favourites links':'Your streaming sources';$('secCount').textContent='Saved on this device';
- const categories=adultOnly?['AdultZone']:SOURCE_CATEGORIES;
- g.innerHTML=`<div class="source-manager">${adultOnly?'<button class="btn ghost" id="backAdultZone">← Back to Favourites</button>':''}<div class="source-form"><h3 id="sourceFormTitle">Add a source</h3><label for="sourceCategory">Section</label><select id="sourceCategory">${categories.map(c=>`<option>${escapeHtml(c)}</option>`).join('')}</select><label for="sourceName">Source name</label><input id="sourceName" maxlength="60" placeholder="e.g. My streaming site"><label for="sourceUrl">Website URL</label><input id="sourceUrl" type="url" inputmode="url" placeholder="https://example.com"><div class="source-actions"><button class="btn primary" id="saveSource">Add source</button><button class="btn ghost" id="cancelSource" hidden>Cancel edit</button></div><p style="color:var(--muted);font-size:12px;line-height:1.5;margin:10px 0 0">Use a full HTTPS website or search URL. Some websites may refuse to load inside an embedded frame.</p></div><div id="sourceGroups"></div></div>`;
+ $('brand').innerHTML=adultOnly?escapeHtml(catLabel(lockedCat))+' <em>Links</em>':'Manage <em>Sources</em>';$('secTitle').textContent=adultOnly?'Manage '+catLabel(lockedCat)+' links':'Your streaming sources';$('secCount').textContent='Saved on this device';
+ const categories=adultOnly?[lockedCat]:SOURCE_CATEGORIES;
+ g.innerHTML=`<div class="source-manager">${adultOnly?'<button class="btn ghost" id="backAdultZone">← Back to '+escapeHtml(catLabel(lockedCat))+'</button>':''}<div class="source-form"><h3 id="sourceFormTitle">Add a source</h3><label for="sourceCategory">Section</label><select id="sourceCategory">${categories.map(c=>`<option value="${escapeHtml(c)}">${escapeHtml(catLabel(c))}</option>`).join('')}</select><label for="sourceName">Source name</label><input id="sourceName" maxlength="60" placeholder="e.g. My streaming site"><label for="sourceUrl">Website URL</label><input id="sourceUrl" type="url" inputmode="url" placeholder="https://example.com"><div class="source-actions"><button class="btn primary" id="saveSource">Add source</button><button class="btn ghost" id="cancelSource" hidden>Cancel edit</button></div><p style="color:var(--muted);font-size:12px;line-height:1.5;margin:10px 0 0">Use a full HTTPS website or search URL. Some websites may refuse to load inside an embedded frame.</p></div><div id="sourceGroups"></div></div>`;
  let editing=null,editingCategory=null;
  const category=$('sourceCategory'),name=$('sourceName'),url=$('sourceUrl'),save=$('saveSource'),cancel=$('cancelSource');
  function reset(){editing=null;editingCategory=null;name.value='';url.value='';$('sourceFormTitle').textContent='Add a source';save.textContent='Add source';cancel.hidden=true}
  cancel.onclick=reset;
  save.onclick=()=>{const cat=category.value,n=name.value.trim(),u=url.value.trim();if(!n)return toast('Enter a source name');let parsed;try{parsed=new URL(u)}catch(e){return toast('Enter a valid website URL')}if(parsed.protocol!=='https:')return toast('Only HTTPS links are supported');if(editing){const old=(sourceLists[editingCategory]||[]).find(x=>x.id===editing);if(old){old.name=n;old.url=u}}else{sourceLists[cat]=sourceLists[cat]||[];sourceLists[cat].push({id:'src-'+Date.now()+'-'+Math.random().toString(36).slice(2,7),name:n,url:u});activeSources[cat]=sourceLists[cat].at(-1).id}saveSources();toast(editing?'Source updated':'Source added');reset();drawGroups()};
- function drawGroups(){const root=$('sourceGroups');root.innerHTML='';for(const cat of categories){const box=document.createElement('section');box.className='source-group';const h=document.createElement('h3');h.textContent=cat;box.appendChild(h);const arr=sourceLists[cat]||[];if(!arr.length){const em=document.createElement('p');em.textContent='No sources added yet.';em.style.color='var(--muted)';box.appendChild(em)}arr.forEach(src=>{const row=document.createElement('div');row.className='source-entry';const meta=document.createElement('div');meta.className='source-meta';const b=document.createElement('b');b.textContent=src.name+(sourceFor(cat)?.id===src.id?'  ✓':'');const sm=document.createElement('small');sm.textContent=src.url;meta.append(b,sm);const choose=document.createElement('button');choose.className='btn '+(sourceFor(cat)?.id===src.id?'primary':'ghost');choose.textContent=sourceFor(cat)?.id===src.id?'Selected':'Use';choose.onclick=()=>{activeSources[cat]=src.id;saveSources();drawGroups();toast('Default source updated for '+cat)};const edit=document.createElement('button');edit.className='btn ghost';edit.textContent='Edit';edit.onclick=()=>{category.value=cat;name.value=src.name;url.value=src.url;editing=src.id;editingCategory=cat;category.value=cat;$('sourceFormTitle').textContent='Edit source';save.textContent='Save changes';cancel.hidden=false;window.scrollTo({top:0,behavior:'smooth'})};const del=document.createElement('button');del.className='btn ghost';del.textContent='Delete';del.onclick=()=>{if(!confirm('Delete '+src.name+'?'))return;sourceLists[cat]=arr.filter(x=>x.id!==src.id);if(activeSources[cat]===src.id)delete activeSources[cat];saveSources();drawGroups()};row.append(meta,choose,edit,del);box.appendChild(row)});root.appendChild(box)}}
+ function drawGroups(){const root=$('sourceGroups');root.innerHTML='';for(const cat of categories){const box=document.createElement('section');box.className='source-group';const h=document.createElement('h3');h.textContent=catLabel(cat);box.appendChild(h);const arr=sourceLists[cat]||[];if(!arr.length){const em=document.createElement('p');em.textContent='No sources added yet.';em.style.color='var(--muted)';box.appendChild(em)}arr.forEach(src=>{const row=document.createElement('div');row.className='source-entry';const meta=document.createElement('div');meta.className='source-meta';const b=document.createElement('b');b.textContent=src.name+(sourceFor(cat)?.id===src.id?'  ✓':'');const sm=document.createElement('small');sm.textContent=src.url;meta.append(b,sm);const choose=document.createElement('button');choose.className='btn '+(sourceFor(cat)?.id===src.id?'primary':'ghost');choose.textContent=sourceFor(cat)?.id===src.id?'Selected':'Use';choose.onclick=()=>{activeSources[cat]=src.id;saveSources();drawGroups();toast('Default source updated for '+catLabel(cat))};const edit=document.createElement('button');edit.className='btn ghost';edit.textContent='Edit';edit.onclick=()=>{category.value=cat;name.value=src.name;url.value=src.url;editing=src.id;editingCategory=cat;category.value=cat;$('sourceFormTitle').textContent='Edit source';save.textContent='Save changes';cancel.hidden=false;window.scrollTo({top:0,behavior:'smooth'})};const del=document.createElement('button');del.className='btn ghost';del.textContent='Delete';del.onclick=()=>{if(!confirm('Delete '+src.name+'?'))return;sourceLists[cat]=arr.filter(x=>x.id!==src.id);if(activeSources[cat]===src.id)delete activeSources[cat];saveSources();drawGroups()};row.append(meta,choose,edit,del);box.appendChild(row)});root.appendChild(box)}}
  drawGroups();
- if(adultOnly){$('backAdultZone').onclick=()=>setPage('AdultZone',true)}
+ if(adultOnly){$('backAdultZone').onclick=()=>setPage(lockedCat,true)}
 }
 function showSourcePicker(cat){const arr=sourceLists[cat]||[];if(arr.length<=1){setPage(cat);return}openSheet(`<h2>Choose ${escapeHtml(cat)} source</h2><p>Select a website to open.</p><div class="opt" id="sourceChoice"></div><button class="btn ghost" id="manageFromPicker" style="margin-top:12px">Manage Sources</button>`);const root=$('sourceChoice');arr.forEach(src=>{const b=document.createElement('button');b.className='btn ghost';b.style.width='100%';b.style.justifyContent='flex-start';b.textContent=src.name+(sourceFor(cat)?.id===src.id?' ✓':'');b.onclick=()=>{activeSources[cat]=src.id;saveSources();closeSheet();setPage(cat)};root.appendChild(b)});$('manageFromPicker').onclick=()=>{closeSheet();setPage('Manage Sources')}}
 
@@ -430,7 +439,7 @@ function needsTopLevel(source){
 function render(){
  try{SOURCE_CATEGORIES.includes(state.page)?sessionStorage.setItem('mh_return',state.page):sessionStorage.removeItem('mh_return')}catch(e){}
  if(state.page==='Manage Sources'){renderSourcesPage(false);syncNav();return}
- if(state.page==='Manage Adult Sources'){renderSourcesPage(true);syncNav();return}
+ if(MANAGE_OF[state.page]){renderSourcesPage(MANAGE_OF[state.page]);syncNav();return}
  if(state.page==='My Playlists'||state.page==='Import Playlist'){renderPlaylistPage();syncNav();return}
  const siteView=$('siteView'), frame=$('siteFrame');
  const activeSource=ALL_SOURCE_CATEGORIES.includes(state.page)?sourceFor(state.page):null;const providerUrl=activeSource?.url||null;
@@ -445,7 +454,7 @@ function render(){
  $('filterBtn').style.display=isProviderPage?'none':'';
  if(isProviderPage){
   const choices=sourceLists[state.page]||[];
-  if(choices.length>1||state.page==='AdultZone'){let picker=$('sourcePicker');if(!picker){picker=document.createElement('div');picker.id='sourcePicker';picker.className='source-picker';$('siteView').before(picker)}document.body.classList.add('has-source-picker');picker.innerHTML='';choices.forEach(src=>{const b=document.createElement('button');b.className='btn '+(src.id===activeSource.id?'primary':'ghost');b.textContent=src.name;b.setAttribute('aria-pressed',src.id===activeSource.id?'true':'false');b.onclick=()=>{activeSources[state.page]=src.id;saveSources();render()};picker.appendChild(b)});if(state.page==='AdultZone'){const manage=document.createElement('button');manage.className='btn ghost';manage.textContent='Manage Favourites Links';manage.onclick=()=>setPage('Manage Adult Sources',true);picker.appendChild(manage)}}else{const old=$('sourcePicker');if(old)old.remove();document.body.classList.remove('has-source-picker')}
+  if(choices.length>1||LOCKED.includes(state.page)){let picker=$('sourcePicker');if(!picker){picker=document.createElement('div');picker.id='sourcePicker';picker.className='source-picker';$('siteView').before(picker)}document.body.classList.add('has-source-picker');picker.innerHTML='';choices.forEach(src=>{const b=document.createElement('button');b.className='btn '+(src.id===activeSource.id?'primary':'ghost');b.textContent=src.name;b.setAttribute('aria-pressed',src.id===activeSource.id?'true':'false');b.onclick=()=>{activeSources[state.page]=src.id;saveSources();render()};picker.appendChild(b)});if(LOCKED.includes(state.page)){const lockedPage=state.page;const manage=document.createElement('button');manage.className='btn ghost';manage.textContent='Manage '+catLabel(lockedPage)+' Links';manage.onclick=()=>setPage(MANAGE_PAGE[lockedPage],true);picker.appendChild(manage)}}else{const old=$('sourcePicker');if(old)old.remove();document.body.classList.remove('has-source-picker')}
   // Some providers reject iframe embedding with X-Frame-Options or CSP.
   // Open known frame-blocking providers as top-level pages in this WebView.
   // Android Back should return to the Movie Hub page in WebView history.
@@ -463,12 +472,12 @@ function render(){
   if(frameNotice)frameNotice.style.display='none';
   frame.removeAttribute('sandbox');
   if(frame.dataset.loadedUrl!==providerUrl){frame.src=providerUrl;frame.dataset.loadedUrl=providerUrl;}
-  $('brand').innerHTML=state.page==='Movies'?'Movie <em>Hub</em>':state.page==='Anime'?'Anime':state.page==='TV Shows'?'TV Shows':state.page==='AdultZone'?'Favourites':'Live TV';
+  $('brand').innerHTML=state.page==='Movies'?'Movie <em>Hub</em>':state.page==='Anime'?'Anime':state.page==='TV Shows'?'TV Shows':LOCKED.includes(state.page)?catLabel(state.page):'Live TV';
   $('secCount').textContent='';syncNav();return;
  }
  document.body.classList.remove('has-source-picker');const stalePicker=$('sourcePicker');if(stalePicker)stalePicker.remove();
  const g=$('grid');const list=pending[state.page]?[]:visible();
- const titles={Movies:'Movies',Anime:'Anime',AdultZone:'Favourites',Favorites:'Favorites',Watched:'Watched'};
+ const titles={Movies:'Movies',Anime:'Anime',AdultZone:'Favourites',VideoDownloader:'Video Downloader',Favorites:'Favorites',Watched:'Watched'};
  const base=titles[state.page]||state.page;
  const tabName={'TRENDING':'Trending','IN THEATER':'In Theater','POPULAR':'Popular'}[state.tab];
  $('secTitle').textContent=['Movies','Anime'].includes(state.page)?`${tabName} ${base}`:base;
@@ -477,7 +486,7 @@ function render(){
  $('brand').innerHTML=state.page==='Movies'?'Movie <em>Hub</em>':base;
  renderHero(list);
  g.innerHTML='';
- if(!list.length){const[t,d,i]=emptyMsg();g.innerHTML=`<div class="empty">${ICON(i)}<b>${t}</b>${d}${state.page==='AdultZone'?'<br><button class="btn primary" id="manageAdultEmpty" style="margin-top:16px">Manage Favourites Links</button>':''}</div>`;if(state.page==='AdultZone')$('manageAdultEmpty').onclick=()=>setPage('Manage Adult Sources',true);syncNav();return}
+ if(!list.length){const[t,d,i]=emptyMsg();g.innerHTML=`<div class="empty">${ICON(i)}<b>${t}</b>${d}${LOCKED.includes(state.page)?'<br><button class="btn primary" id="manageAdultEmpty" style="margin-top:16px">Manage '+catLabel(state.page)+' Links</button>':''}</div>`;if(LOCKED.includes(state.page)){const lp=state.page;$('manageAdultEmpty').onclick=()=>setPage(MANAGE_PAGE[lp],true)}syncNav();return}
  list.forEach((x,i)=>{
   const c=document.createElement('article');c.className='card';c.tabIndex=0;c.style.setProperty('--i',Math.min(i,12));
   c.innerHTML=`<div class="pw"><img loading="lazy" alt=""><button class="fav" aria-label="Favorite">${ICON('heart')}</button></div><div class="title"></div><div class="year"></div>`;
@@ -576,8 +585,15 @@ function filterSheet(){
  document.querySelectorAll('#sorts button').forEach(b=>b.onclick=()=>{state.sort=b.dataset.s;document.querySelectorAll('#sorts button').forEach(x=>x.classList.toggle('active',x===b));render()});
  $('tHide').onclick=()=>{state.hideSeen=!state.hideSeen;$('tHide').querySelector('.sw').classList.toggle('on',state.hideSeen);render()}}
 
-function setPage(p,authorized=false){if(p==='AdultZone'&&!authorized)afterAdultUnlock=null;if(p==='AdultZone'&&!authorized&&!adultUnlocked){adultAccessPrompt();return}if(p!=='AdultZone'&&p!=='Manage Adult Sources'&&state.page==='AdultZone')adultUnlocked=false;
- if(p==='Manage Adult Sources'&&!adultUnlocked){adultAccessPrompt();return}state.page=p;if(p!=='Playlist Player'){const f=$('siteFrame');if(f){f.src='about:blank';delete f.dataset.loadedUrl}}state.sort=state.sort;
+function setPage(p,authorized=false){
+ const lockedTarget=LOCKED.includes(p)?p:(MANAGE_OF[p]||null);
+ const fromLocked=LOCKED.includes(state.page)?state.page:(MANAGE_OF[state.page]||null);
+ // Each locked section asks for the password again when you arrive from somewhere else.
+ if(lockedTarget&&!authorized&&fromLocked!==lockedTarget)adultUnlocked=false;
+ if(LOCKED.includes(p)&&!authorized)afterAdultUnlock=null;
+ if(lockedTarget&&!adultUnlocked){pendingLockedPage=p;adultAccessPrompt();return}
+ if(!lockedTarget&&fromLocked)adultUnlocked=false;
+ state.page=p;if(p!=='Playlist Player'){const f=$('siteFrame');if(f){f.src='about:blank';delete f.dataset.loadedUrl}}state.sort=state.sort;
  document.querySelectorAll('.ni').forEach(n=>n.classList.toggle('active',n.dataset.page===p));
  render();window.scrollTo({top:0,behavior:'smooth'})}
 function syncNav(){document.querySelectorAll('.bn').forEach(b=>{const n=b.dataset.nav;b.classList.toggle('active',n==='Favorites'?state.page==='Favorites':n==='home'?state.page!=='Favorites':false)})}
