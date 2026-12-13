@@ -67,6 +67,8 @@ class BrowserActivity : AppCompatActivity() {
     private class Detected(val key: String, val url: String, val referer: String?, val stream: Boolean) {
         @Volatile var info: Hls.StreamInfo? = null
         @Volatile var probed = false
+        @Volatile var size = -1L
+        @Volatile var durationMs = -1L
     }
 
     private val probePool = java.util.concurrent.Executors.newFixedThreadPool(2)
@@ -518,6 +520,14 @@ class BrowserActivity : AppCompatActivity() {
             Detected(key, uri.toString(), referer, stream).also { detected.add(it) }
         }
         runOnUiThread { updateVideoButton() }
+        if (!stream) {
+            val ua = userAgent
+            probePool.execute {
+                probeFile(item, referer ?: pageUrl, ua)
+                item.probed = true
+                runOnUiThread { updateVideoButton() }
+            }
+        }
         if (stream) {
             val ua = userAgent
             probePool.execute {
@@ -529,6 +539,37 @@ class BrowserActivity : AppCompatActivity() {
                 item.probed = true
                 runOnUiThread { updateVideoButton() }
             }
+        }
+    }
+
+    /** Finds the size and length of a plain video file so the list can tell videos apart. */
+    private fun probeFile(item: Detected, referer: String?, ua: String?) {
+        val headers = HashMap<String, String>()
+        if (!referer.isNullOrBlank()) headers["Referer"] = referer
+        if (!ua.isNullOrBlank()) headers["User-Agent"] = ua
+        CookieManager.getInstance().getCookie(item.url)?.let { headers["Cookie"] = it }
+        try {
+            val c = java.net.URL(item.url).openConnection() as java.net.HttpURLConnection
+            c.connectTimeout = 10000
+            c.readTimeout = 10000
+            c.requestMethod = "GET"
+            for ((k, v) in headers) c.setRequestProperty(k, v)
+            c.setRequestProperty("Range", "bytes=0-0")
+            val range = c.getHeaderField("Content-Range")
+            val total = range?.substringAfterLast('/')?.toLongOrNull()
+            item.size = total ?: c.contentLengthLong
+            c.disconnect()
+        } catch (e: Exception) {
+            // size stays unknown
+        }
+        try {
+            val r = android.media.MediaMetadataRetriever()
+            r.setDataSource(item.url, headers)
+            item.durationMs = r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: -1L
+            r.release()
+        } catch (e: Exception) {
+            // duration stays unknown
         }
     }
 
@@ -554,12 +595,18 @@ class BrowserActivity : AppCompatActivity() {
         btnVideos.text = getString(R.string.videos_found, count)
     }
 
-    private fun describe(d: Detected): String {
+    private fun describe(d: Detected, number: Int): String {
         val name = URLUtil.guessFileName(d.url, null, null)
         val host = Uri.parse(d.url).host ?: ""
-        if (!d.stream) return name + "\n" + host
-        val info = d.info
         val tags = ArrayList<String>()
+        if (!d.stream) {
+            if (d.size > 0) tags.add(android.text.format.Formatter.formatShortFileSize(this, d.size))
+            if (d.durationMs > 0) tags.add(formatDuration(d.durationMs / 1000.0))
+            if (tags.isEmpty() && !d.probed) tags.add("...")
+            val head = if (tags.isEmpty()) "" else tags.joinToString(" \u2022 ") + "\n"
+            return "$number. " + head + name + "\n" + host
+        }
+        val info = d.info
         tags.add(getString(R.string.stream_label))
         if (info != null) {
             if (info.master && info.heights.isNotEmpty()) tags.add(info.heights.first().toString() + "p")
@@ -569,7 +616,7 @@ class BrowserActivity : AppCompatActivity() {
         } else if (!d.probed) {
             tags.add("...")
         }
-        return tags.joinToString(" \u2022 ") + "\n" + name + " \u2022 " + host
+        return "$number. " + tags.joinToString(" \u2022 ") + "\n" + name + " \u2022 " + host
     }
 
     private fun formatDuration(sec: Double): String {
@@ -583,28 +630,63 @@ class BrowserActivity : AppCompatActivity() {
     private fun showVideoList() {
         val list = visibleDetected()
         if (list.isEmpty()) return
-        val labels = list.map { describe(it) }.toTypedArray()
-        val dialog = AlertDialog.Builder(this)
+        val labels = list.mapIndexed { i, d -> describe(d, i + 1) }.toTypedArray()
+        AlertDialog.Builder(this)
             .setTitle(R.string.videos_title)
-            .setItems(labels) { _, i -> startDownload(list[i]) }
+            .setItems(labels) { _, i -> showVideoActions(list[i], i + 1) }
             .setNegativeButton(R.string.cancel, null)
-            .create()
-        dialog.setOnShowListener {
-            // Long-press an item to send it straight to 1DM+.
-            dialog.listView.setOnItemLongClickListener { _, _, i, _ ->
-                val d = list[i]
-                dialog.dismiss()
-                ExternalDownloader.send(this, d.url, d.referer ?: web.url, userAgent)
-                true
-            }
-        }
-        dialog.show()
+            .show()
     }
 
-    private fun startDownload(d: Detected) {
+    private fun showVideoActions(d: Detected, number: Int) {
+        val items = arrayOf(
+            getString(R.string.video_download),
+            getString(R.string.video_preview),
+            getString(R.string.send_to_1dm)
+        )
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.video_number, number))
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> askNameThenDownload(d, number)
+                    1 -> PlayerActivity.startUrl(this, d.url, d.referer ?: web.url, userAgent)
+                    2 -> ExternalDownloader.send(this, d.url, d.referer ?: web.url, userAgent)
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    /** Lets the person name the file (for example "Episode 1") before it is saved. */
+    private fun askNameThenDownload(d: Detected, number: Int) {
+        val title = (web.title ?: "").trim().ifEmpty { "video" }
+        val multiple = visibleDetected().size > 1
+        val suggestion = Downloads.sanitize(if (multiple) "$title ($number)" else title).take(80)
+        val input = android.widget.EditText(this).apply {
+            setText(suggestion)
+            setSelectAllOnFocus(true)
+            setSingleLine(true)
+            setTextColor(resources.getColor(R.color.text, theme))
+        }
+        val box = android.widget.FrameLayout(this)
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        box.setPadding(pad, pad / 2, pad, 0)
+        box.addView(input)
+        AlertDialog.Builder(this)
+            .setTitle(R.string.name_title)
+            .setView(box)
+            .setPositiveButton(R.string.video_download) { _, _ ->
+                val name = Downloads.sanitize(input.text.toString().trim().ifEmpty { suggestion })
+                startDownload(d, name)
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun startDownload(d: Detected, chosenName: String) {
         val ua = web.settings.userAgentString
         if (!d.stream) {
-            Downloads.enqueue(this, d.url, ua, null, null, d.referer ?: web.url)
+            Downloads.enqueue(this, d.url, ua, null, null, d.referer ?: web.url, chosenName)
             return
         }
         val info = d.info
@@ -616,8 +698,7 @@ class BrowserActivity : AppCompatActivity() {
             Toast.makeText(this, info.unsupported, Toast.LENGTH_LONG).show()
             return
         }
-        val title = (web.title ?: "").trim().ifEmpty { "video" }
-        val name = Downloads.sanitize(title).take(80)
+        val name = chosenName.take(80)
         val referer = d.referer ?: web.url
         val heights = info?.heights ?: emptyList()
         if (heights.size < 2) {

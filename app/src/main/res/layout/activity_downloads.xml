@@ -6,6 +6,7 @@
     android:orientation="vertical">
 
     <LinearLayout
+        android:id="@+id/topBar"
         android:layout_width="match_parent"
         android:layout_height="52dp"
         android:background="@color/bar"
@@ -29,6 +30,55 @@
             android:textColor="@color/text"
             android:textSize="18sp"
             android:textStyle="bold" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/selBar"
+        android:layout_width="match_parent"
+        android:layout_height="52dp"
+        android:background="#2A2110"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <ImageButton
+            android:id="@+id/selClose"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/cancel"
+            android:src="@drawable/ic_close"
+            android:tint="@color/text" />
+
+        <TextView
+            android:id="@+id/selCount"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:paddingStart="4dp"
+            android:textColor="@color/text"
+            android:textSize="17sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/selAll"
+            style="@style/SelAction"
+            android:text="@string/sel_all" />
+
+        <TextView
+            android:id="@+id/selRename"
+            style="@style/SelAction"
+            android:text="@string/dl_rename" />
+
+        <TextView
+            android:id="@+id/selShare"
+            style="@style/SelAction"
+            android:text="@string/dl_share" />
+
+        <TextView
+            android:id="@+id/selDelete"
+            style="@style/SelAction"
+            android:text="@string/dl_delete" />
     </LinearLayout>
 
     <LinearLayout

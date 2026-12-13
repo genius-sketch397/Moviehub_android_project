@@ -29,6 +29,8 @@ class DownloadsActivity : AppCompatActivity() {
     private val files = ArrayList<File>()
     private val handler = Handler(Looper.getMainLooper())
     private var wasActive = false
+    private val selected = LinkedHashSet<String>()
+    private val selecting get() = selected.isNotEmpty()
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -48,6 +50,9 @@ class DownloadsActivity : AppCompatActivity() {
             v.findViewById<TextView>(R.id.meta).text =
                 Formatter.formatShortFileSize(this@DownloadsActivity, f.length()) + "  -  " +
                     DateFormat.getDateInstance().format(Date(f.lastModified()))
+            val on = selected.contains(f.absolutePath)
+            v.findViewById<View>(R.id.row).setBackgroundColor(if (on) 0x33FF9D21 else 0x00000000)
+            v.findViewById<View>(R.id.check).visibility = if (on) View.VISIBLE else View.GONE
             return v
         }
     }
@@ -59,7 +64,118 @@ class DownloadsActivity : AppCompatActivity() {
         empty = findViewById(R.id.empty)
         findViewById<ImageButton>(R.id.btnBack).setOnClickListener { finish() }
         list.adapter = adapter
-        list.setOnItemClickListener { _, _, position, _ -> showActions(files[position]) }
+        list.setOnItemClickListener { _, _, position, _ ->
+            if (selecting) toggle(files[position]) else showActions(files[position])
+        }
+        list.setOnItemLongClickListener { _, _, position, _ ->
+            toggle(files[position])
+            true
+        }
+        findViewById<View>(R.id.selClose).setOnClickListener { clearSelection() }
+        findViewById<View>(R.id.selAll).setOnClickListener {
+            if (selected.size == files.size) clearSelection() else {
+                files.forEach { selected.add(it.absolutePath) }
+                updateSelection()
+            }
+        }
+        findViewById<View>(R.id.selRename).setOnClickListener { selectedFiles().singleOrNull()?.let { promptRename(it) } }
+        findViewById<View>(R.id.selShare).setOnClickListener { shareMany(selectedFiles()) }
+        findViewById<View>(R.id.selDelete).setOnClickListener { confirmDeleteMany(selectedFiles()) }
+        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (selecting) clearSelection() else finish()
+            }
+        })
+        Toast.makeText(this, R.string.dl_hint_select, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun selectedFiles(): List<File> = files.filter { selected.contains(it.absolutePath) }
+
+    private fun toggle(f: File) {
+        if (!selected.remove(f.absolutePath)) selected.add(f.absolutePath)
+        updateSelection()
+    }
+
+    private fun clearSelection() {
+        selected.clear()
+        updateSelection()
+    }
+
+    private fun updateSelection() {
+        val on = selecting
+        findViewById<View>(R.id.selBar).visibility = if (on) View.VISIBLE else View.GONE
+        findViewById<View>(R.id.topBar).visibility = if (on) View.GONE else View.VISIBLE
+        findViewById<TextView>(R.id.selCount).text = getString(R.string.sel_count, selected.size)
+        findViewById<View>(R.id.selRename).visibility = if (selected.size == 1) View.VISIBLE else View.GONE
+        adapter.notifyDataSetChanged()
+    }
+
+    private fun promptRename(file: File) {
+        val dot = file.name.lastIndexOf('.')
+        val base = if (dot > 0) file.name.substring(0, dot) else file.name
+        val input = android.widget.EditText(this).apply {
+            setText(base)
+            setSelectAllOnFocus(true)
+            setSingleLine(true)
+            setTextColor(resources.getColor(R.color.text, theme))
+        }
+        val box = android.widget.FrameLayout(this)
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        box.setPadding(pad, pad / 2, pad, 0)
+        box.addView(input)
+        AlertDialog.Builder(this)
+            .setTitle(R.string.dl_rename)
+            .setView(box)
+            .setPositiveButton(R.string.dl_rename) { _, _ ->
+                val name = input.text.toString().trim()
+                if (name.isNotEmpty()) {
+                    val result = Downloads.rename(file, name)
+                    Toast.makeText(
+                        this,
+                        if (result != null) R.string.dl_renamed else R.string.dl_rename_failed,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    selected.clear()
+                    refresh()
+                    updateSelection()
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun shareMany(list: List<File>) {
+        if (list.isEmpty()) return
+        try {
+            val i = if (list.size == 1) {
+                Intent(Intent.ACTION_SEND)
+                    .setType(Downloads.mimeOf(list[0].name))
+                    .putExtra(Intent.EXTRA_STREAM, uriFor(list[0]))
+            } else {
+                Intent(Intent.ACTION_SEND_MULTIPLE)
+                    .setType("*/*")
+                    .putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(list.map { uriFor(it) }))
+            }
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            startActivity(Intent.createChooser(i, getString(R.string.dl_share)))
+        } catch (e: Exception) {
+            Toast.makeText(this, R.string.no_app, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun confirmDeleteMany(list: List<File>) {
+        if (list.isEmpty()) return
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.dl_delete_many, list.size))
+            .setMessage(list.joinToString("\n") { it.name })
+            .setPositiveButton(R.string.dl_delete) { _, _ ->
+                list.forEach { it.delete() }
+                selected.clear()
+                refresh()
+                updateSelection()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
     }
 
     override fun onResume() {
@@ -124,6 +240,7 @@ class DownloadsActivity : AppCompatActivity() {
             ?.sortedByDescending { it.lastModified() }
             ?: emptyList()
         files.addAll(found)
+        selected.retainAll(files.map { it.absolutePath }.toSet())
         adapter.notifyDataSetChanged()
         empty.visibility = if (files.isEmpty()) View.VISIBLE else View.GONE
     }
@@ -134,6 +251,7 @@ class DownloadsActivity : AppCompatActivity() {
             getString(R.string.dl_open_with),
             getString(R.string.dl_share),
             getString(R.string.dl_save_copy),
+            getString(R.string.dl_rename),
             getString(R.string.dl_delete)
         )
         AlertDialog.Builder(this)
@@ -144,7 +262,8 @@ class DownloadsActivity : AppCompatActivity() {
                     1 -> openWith(file)
                     2 -> share(file)
                     3 -> saveCopy(file)
-                    4 -> confirmDelete(file)
+                    4 -> promptRename(file)
+                    5 -> confirmDelete(file)
                 }
             }
             .show()

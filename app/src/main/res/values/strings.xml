@@ -65,4 +65,18 @@
     <string name="list_updating">Updating the block list…</string>
     <string name="list_updated">Block list updated: %1$d domains.</string>
     <string name="list_update_failed">Could not update the block list. Check your connection.</string>
+    <string name="dl_rename">Rename</string>
+    <string name="dl_renamed">Renamed</string>
+    <string name="dl_rename_failed">Could not rename. A file with that name may already exist.</string>
+    <string name="sel_all">All</string>
+    <string name="sel_count">%1$d selected</string>
+    <string name="dl_delete_many">Delete %1$d files?</string>
+    <string name="dl_hint_select">Tip: long-press a file to select several.</string>
+    <string name="video_download">Download</string>
+    <string name="video_preview">Preview (play in app)</string>
+    <string name="video_number">Video %1$d</string>
+    <string name="name_title">Name this download</string>
+    <string name="player_back10">Back 10 seconds</string>
+    <string name="player_fwd10">Forward 10 seconds</string>
+    <string name="player_play_pause">Play or pause</string>
 </resources>

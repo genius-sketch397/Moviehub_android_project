@@ -148,6 +148,22 @@ object Downloads {
         return base + " (" + i + ")" + ext
     }
 
+    /** Keeps the original extension when the user typed a new name without one. */
+    fun withExtension(name: String, original: String): String {
+        val ext = original.substringAfterLast('.', "")
+        if (ext.isEmpty() || ext.length > 5) return name
+        return if (name.lowercase().endsWith("." + ext.lowercase())) name else "$name.$ext"
+    }
+
+    /** Renames a downloaded file. Returns the new file, or null if it failed. */
+    fun rename(file: File, newName: String): File? {
+        val clean = sanitize(newName)
+        val target = File(file.parentFile, withExtension(clean, file.name))
+        if (target.name == file.name) return file
+        if (target.exists()) return null
+        return if (file.renameTo(target)) target else null
+    }
+
     fun mimeOf(name: String): String {
         val ext = name.substringAfterLast('.', "").lowercase()
         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
@@ -165,10 +181,13 @@ object Downloads {
         userAgent: String?,
         contentDisposition: String?,
         mime: String?,
-        referer: String?
+        referer: String?,
+        customName: String? = null
     ) {
         try {
-            val name = uniqueName(dir(ctx), sanitize(URLUtil.guessFileName(url, contentDisposition, mime)))
+            val guessed = sanitize(URLUtil.guessFileName(url, contentDisposition, mime))
+            val base = if (customName.isNullOrBlank()) guessed else withExtension(sanitize(customName), guessed)
+            val name = uniqueName(dir(ctx), base)
             val req = DownloadManager.Request(Uri.parse(url))
             if (!mime.isNullOrBlank()) req.setMimeType(mime)
             CookieManager.getInstance().getCookie(url)?.let { req.addRequestHeader("Cookie", it) }
