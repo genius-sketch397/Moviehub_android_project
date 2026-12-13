@@ -248,7 +248,9 @@ object Hls {
 
         if (audio != null) {
             val mp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
-            if (mux(listOf(joined, audioPart), mp4, requireAudioFromLast = true)) {
+            if (mux(listOf(joined, audioPart), mp4, requireAudioFromLast = true, expectedSec = video.duration) &&
+                looksComplete(mp4, joined)
+            ) {
                 joined.delete()
                 audioPart.delete()
                 return mp4
@@ -268,14 +270,17 @@ object Hls {
             srcAudio = tsHasAudio(joined)
             val mp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
             // Only accept the mp4 if it kept the sound the .ts really contains.
-            if (mux(listOf(joined), mp4) && (!srcAudio || hasAudio(mp4))) {
+            if (mux(listOf(joined), mp4, expectedSec = video.duration) &&
+                looksComplete(mp4, joined) &&
+                (!srcAudio || hasAudio(mp4))
+            ) {
                 joined.delete()
                 return mp4
             }
             mp4.delete()
-            if (srcAudio) {
-                HlsState.note = " Kept as .ts because converting to mp4 on this phone would lose the sound."
-            }
+            HlsState.note = " Kept as .ts: converting to mp4 did not finish correctly on this phone, " +
+                "so the original download was not touched."
+
         }
         if (!srcAudio && !hasAudio(joined)) noAudioNote()
         return joined
@@ -390,6 +395,9 @@ object Hls {
         }
         return false
     }
+
+    /** The mp4 must be a believable size next to what it was made from, or the original is kept. */
+    private fun looksComplete(mp4: File, source: File): Boolean = mp4.length() >= source.length() * 6 / 10
 
     private fun noAudioNote() {
         HlsState.note = " No sound was found in this stream. The sound may be in a separate playlist " +
@@ -740,7 +748,12 @@ object Hls {
      * Rewraps the downloaded file(s) as .mp4 without re-encoding. The first file supplies video
      * (and its own audio); any further files supply audio only. Returns false if it cannot.
      */
-    private fun mux(inputs: List<File>, output: File, requireAudioFromLast: Boolean = false): Boolean {
+    private fun mux(
+        inputs: List<File>,
+        output: File,
+        requireAudioFromLast: Boolean = false,
+        expectedSec: Double = 0.0
+    ): Boolean {
         val extractors = ArrayList<MediaExtractor>()
         val maps = ArrayList<HashMap<Int, Int>>()
         val aacRates = HashMap<Int, Int>() // muxer track id -> sample rate, for AAC tracks
@@ -794,6 +807,7 @@ object Hls {
                     if (t in 0 until base) base = t
                 }
                 if (base == Long.MAX_VALUE) base = 0L
+                var maxPts = 0L
                 val buf = ByteBuffer.allocate(8 * 1024 * 1024)
                 val info = MediaCodec.BufferInfo()
                 while (true) {
@@ -819,6 +833,7 @@ object Hls {
                     info.offset = 0
                     info.size = n
                     info.presentationTimeUs = (ex.sampleTime - base).coerceAtLeast(0L)
+                    if (info.presentationTimeUs > maxPts) maxPts = info.presentationTimeUs
                     info.flags = if ((ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
                         MediaCodec.BUFFER_FLAG_KEY_FRAME
                     } else {
@@ -833,7 +848,8 @@ object Hls {
                     }
                     ex.advance()
                 }
-                true
+                // If the reader gave up halfway, the file is only the start of the video: say so.
+                expectedSec <= 0.0 || maxPts >= expectedSec * 1_000_000.0 * 0.85
             }
         } catch (e: Exception) {
             false
