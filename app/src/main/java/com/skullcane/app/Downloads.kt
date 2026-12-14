@@ -42,7 +42,7 @@ object Downloads {
     private class Job(val label: String, val isStream: Boolean, val begin: () -> Unit)
 
     private val lock = Any()
-    private val waiting = java.util.ArrayDeque<Job>()
+    private val waiting = mutableListOf<Job>()
     private var activeJobs = 0
     private var activeStream = false
     private const val MAX_ACTIVE_JOBS = 3
