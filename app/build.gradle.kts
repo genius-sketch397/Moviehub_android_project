@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -51,7 +53,7 @@ val generateSkullcaneIcon = tasks.register("generateSkullcaneIcon") {
         val destination = outputIcon.get().asFile
         destination.parentFile.mkdirs()
         destination.writeBytes(
-            java.util.Base64.getDecoder().decode(encodedIcon.readText().trim())
+            Base64.getDecoder().decode(encodedIcon.readText().trim())
         )
     }
 }
