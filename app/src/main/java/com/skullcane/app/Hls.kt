@@ -758,22 +758,88 @@ object Hls {
 
     // ---------------------------------------------------------------- network
 
+    private const val PROFILES = 6
+    private const val FALLBACK_UA =
+        "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/124.0.0.0 Mobile Safari/537.36"
+
+    /** Which header combination last worked for a host, so later requests start with it. */
+    private val goodProfile = ConcurrentHashMap<String, Int>()
+
+    /**
+     * Some CDNs answer 403 to one header combination (a Referer or Origin they do not expect,
+     * cookies, a WebView user agent) and 200 to another. On 401/403 this tries the other
+     * combinations and remembers the one that works.
+     */
     internal fun open(startUrl: String, ua: String?, referer: String?, range: String?): HttpURLConnection {
+        val host = try {
+            URL(startUrl).host ?: ""
+        } catch (e: Exception) {
+            ""
+        }
+        val first = goodProfile[host] ?: 0
+        var denied: HttpException? = null
+        for (k in 0 until PROFILES) {
+            val profile = (first + k) % PROFILES
+            try {
+                val c = openWith(startUrl, ua, referer, range, profile)
+                goodProfile[host] = profile
+                return c
+            } catch (e: HttpException) {
+                if (e.code != 401 && e.code != 403) throw e
+                denied = e
+            }
+        }
+        throw denied ?: HttpException(403)
+    }
+
+    private fun openWith(
+        startUrl: String,
+        ua: String?,
+        referer: String?,
+        range: String?,
+        profile: Int
+    ): HttpURLConnection {
+        val pageOrigin = originOf(referer)
+        val ownOrigin = originOf(startUrl)
+        var ref: String? = referer
+        var origin: String? = pageOrigin
+        var cookies = true
+        var agent: String = ua ?: "Mozilla/5.0"
+        when (profile) {
+            1 -> origin = null
+            2 -> {
+                ref = null
+                origin = null
+            }
+            3 -> ref = pageOrigin?.let { "$it/" }
+            4 -> {
+                ref = null
+                origin = null
+                cookies = false
+                agent = FALLBACK_UA
+            }
+            5 -> {
+                ref = ownOrigin?.let { "$it/" }
+                origin = ownOrigin
+            }
+        }
         var current = startUrl
         var redirects = 0
-        val origin = originOf(referer)
         while (true) {
             val c = URL(current).openConnection() as HttpURLConnection
             c.instanceFollowRedirects = false
             c.connectTimeout = 20000
             c.readTimeout = 30000
-            c.setRequestProperty("User-Agent", ua ?: "Mozilla/5.0")
+            c.setRequestProperty("User-Agent", agent)
             c.setRequestProperty("Accept", "*/*")
             c.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
-            if (!referer.isNullOrBlank()) c.setRequestProperty("Referer", referer)
+            if (!ref.isNullOrBlank()) c.setRequestProperty("Referer", ref)
             if (origin != null) c.setRequestProperty("Origin", origin)
             if (range != null) c.setRequestProperty("Range", range)
-            CookieManager.getInstance().getCookie(current)?.let { c.setRequestProperty("Cookie", it) }
+            if (cookies) {
+                CookieManager.getInstance().getCookie(current)?.let { c.setRequestProperty("Cookie", it) }
+            }
             val code = c.responseCode
             if (code in 300..399 && redirects < 8) {
                 val loc = c.getHeaderField("Location")
