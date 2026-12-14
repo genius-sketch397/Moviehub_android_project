@@ -23,7 +23,7 @@ object Dash {
     private const val CHUNK = 2L * 1024 * 1024
     private const val MAX_SEGMENTS = 60000
     private const val MAX_WHOLE_NO_RANGE = 150L * 1024 * 1024
-    private const val THREADS = 6
+    private const val THREADS = 3
 
     private const val DRM_MESSAGE = "This stream is protected (DRM) and cannot be saved."
 
@@ -76,7 +76,7 @@ object Dash {
 
     // ---------------------------------------------------------------- download
 
-    internal fun download(
+    fun download(
         ctx: Context,
         manifestUrl: String,
         text: String,
