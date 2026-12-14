@@ -258,7 +258,7 @@ object Downloads {
             }
         } catch (e: Exception) {
             part?.delete()
-            if (cancelled) return
+            if (p.cancelled) return
             val msg = "The site refused the download (" + (e.message ?: "unknown error") + ")."
             val listener = failureListener
             if (listener != null) {
@@ -409,7 +409,7 @@ object Downloads {
                     temp.outputStream().use { output ->
                         val buffer = ByteArray(64 * 1024)
                         while (true) {
-                            if (cancelled) throw IOException("cancelled")
+                            if (p.cancelled) throw IOException("cancelled")
                             val n = input.read(buffer)
                             if (n < 0) break
                             output.write(buffer, 0, n)
@@ -441,7 +441,7 @@ object Downloads {
                                         val buffer = ByteArray(64 * 1024)
                                         var received = 0L
                                         while (true) {
-                                            if (cancelled) throw IOException("cancelled")
+                                            if (p.cancelled) throw IOException("cancelled")
                                             val n = input.read(buffer)
                                             if (n < 0) break
                                             output.write(buffer, 0, n)
@@ -467,7 +467,7 @@ object Downloads {
                     chunks.forEach { part -> part.inputStream().use { it.copyTo(output) } }
                 }
             }
-            if (cancelled) throw IOException("cancelled")
+            if (p.cancelled) throw IOException("cancelled")
             if (!temp.renameTo(target)) throw IOException("could not finalize downloaded file")
             toast(ctx, "Download finished: ${p.name}")
         } catch (e: Exception) {
