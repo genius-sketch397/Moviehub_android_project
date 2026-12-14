@@ -37,12 +37,15 @@ object Downloads {
 
     private val pending = ConcurrentHashMap<Long, Pending>()
 
-    // ---- One download at a time: later ones wait in a queue and start by themselves. ----
-    private class Job(val label: String, val begin: () -> Unit)
+    // Up to three jobs run at once. Stream jobs stay single-threaded at the job level
+    // because HlsState is shared; ordinary file downloads can use all three slots.
+    private class Job(val label: String, val isStream: Boolean, val begin: () -> Unit)
 
     private val lock = Any()
     private val waiting = java.util.ArrayDeque<Job>()
-    private var current: Job? = null
+    private var activeJobs = 0
+    private var activeStream = false
+    private const val MAX_ACTIVE_JOBS = 3
 
     /** Name of the file the Download Manager is writing right now (hidden from the list). */
     @Volatile var activeFileName: String? = null
@@ -54,38 +57,52 @@ object Downloads {
 
     class Progress(val name: String, val done: Long, val total: Long, val waitingNetwork: Boolean)
 
-    /** Starts the job now if nothing is running, otherwise puts it at the back of the queue. */
-    fun submit(ctx: Context, label: String, begin: () -> Unit) {
-        val job = Job(label, begin)
-        var ahead = -1
-        synchronized(lock) {
-            if (current == null) current = job else {
-                waiting.addLast(job)
-                ahead = waiting.size
-            }
+    /** Queue a job; up to three jobs may run concurrently. */
+    fun submit(ctx: Context, label: String, isStream: Boolean = false, begin: () -> Unit) {
+        synchronized(lock) { waiting.addLast(Job(label, isStream, begin)) }
+        pumpQueue()
+        val queued = synchronized(lock) { waiting.any { it.label == label } }
+        if (queued) {
+            val ahead = synchronized(lock) { waiting.indexOfFirst { it.label == label } + 1 }
+            toast(ctx, ctx.getString(R.string.dl_queued, label, ahead))
         }
-        if (ahead < 0) run(job) else toast(ctx, ctx.getString(R.string.dl_queued, label, ahead))
+    }
+
+    private fun pumpQueue() {
+        while (true) {
+            val next = synchronized(lock) {
+                if (activeJobs >= MAX_ACTIVE_JOBS) return
+                val index = waiting.indexOfFirst { !it.isStream || !activeStream }
+                if (index < 0) return
+                val job = waiting.removeAt(index)
+                activeJobs++
+                if (job.isStream) activeStream = true
+                job
+            }
+            run(next)
+        }
     }
 
     private fun run(job: Job) {
-        cancelled = false
         try {
             job.begin()
         } catch (e: Exception) {
-            jobFinished()
+            jobFinished(job.isStream)
         }
     }
 
-    /** Must be called exactly once when the running job ends (done, failed or cancelled). */
-    fun jobFinished() {
-        activeFileName = null
-        activeDmId = -1L
-        httpMode = false
-        val next = synchronized(lock) {
-            current = waiting.pollFirst()
-            current
+    /** Must be called exactly once when the running job ends. */
+    fun jobFinished(isStream: Boolean = false) {
+        synchronized(lock) {
+            if (activeJobs > 0) activeJobs--
+            if (isStream) activeStream = false
         }
-        if (next != null) run(next)
+        if (activeJobs == 0) {
+            activeFileName = null
+            activeDmId = -1L
+            httpMode = false
+        }
+        pumpQueue()
     }
 
     fun waitingLabels(): List<String> = synchronized(lock) { waiting.map { it.label } }
@@ -168,7 +185,7 @@ object Downloads {
         }
         if (status == DownloadManager.STATUS_SUCCESSFUL) {
             toast(ctx, "Download finished: " + p.name)
-            jobFinished()
+            jobFinished(false)
             return
         }
         toast(ctx, "Download Manager failed (" + describe(reason) + "). Trying again inside the app...")
@@ -182,7 +199,7 @@ object Downloads {
             try {
                 httpDownload(ctx, p)
             } finally {
-                jobFinished()
+                jobFinished(false)
             }
         }.start()
     }
@@ -334,7 +351,7 @@ object Downloads {
             toast(ctx, "Downloading $name (see Downloads in the menu)")
         } catch (e: Exception) {
             toast(ctx, "Download failed: " + (e.message ?: "unknown error"))
-            jobFinished()
+            jobFinished(false)
         }
     }
 
