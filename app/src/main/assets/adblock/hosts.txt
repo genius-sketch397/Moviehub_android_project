@@ -1,4 +1,4 @@
-# Movie Hub ad / tracker block list.
+# Skullcane ad / tracker block list.
 # One domain per line. Sub-domains are blocked too.
 # You can also paste lines in hosts-file format (0.0.0.0 example.com).
 doubleclick.net

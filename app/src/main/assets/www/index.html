@@ -5,7 +5,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-src https:; connect-src https:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <script>try{var t=localStorage.getItem('mh_theme');t=t?JSON.parse(t):'dark';var l=t==='light'||(t==='system'&&matchMedia('(prefers-color-scheme: light)').matches);document.documentElement.dataset.theme=l?'light':'dark'}catch(e){}</script>
-<title>Movie Hub</title>
+<title>Skullcane</title>
 <style>
 :root{--bg:#07080d;--text:#f5f6fa;--muted:#9aa0b4;--accent:#ff9d21;--accent2:#ff5e62;--violet:#7b61ff;
 --glass:rgba(255,255,255,.07);--glass2:rgba(255,255,255,.11);--stroke:rgba(255,255,255,.14);--r:20px;
@@ -140,7 +140,7 @@ ol.st{margin:8px 0 0;padding-left:20px;color:var(--soft);font-size:14px;line-hei
 .toast{position:fixed;left:50%;bottom:calc(96px + var(--bot));transform:translate(-50%,20px);z-index:60;max-width:min(92%,420px);padding:13px 18px;border-radius:16px;font-size:14px;font-weight:500;background:var(--toast);border:1px solid var(--stroke);box-shadow:0 14px 40px #000a;backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);opacity:0;pointer-events:none;transition:.3s;text-align:center}
 .toast.show{opacity:1;transform:translate(-50%,0)}
 
-/* Streaming websites are displayed inside the Movie Hub content area. */
+/* Streaming websites are displayed inside the Skullcane content area. */
 .site-view{position:relative;width:100%;height:calc(100dvh - 150px);min-height:420px;margin:0 0 90px;border:1px solid var(--stroke);border-radius:16px;overflow:hidden;background:#080a10}
 .site-view iframe{display:block;width:100%;height:100%;border:0;background:#080a10}
 .site-open-full{position:absolute;z-index:5;right:12px;top:12px;padding:9px 13px;border:1px solid #ffffff35;border-radius:10px;background:#171b25ee;color:#fff;font:600 13px system-ui;box-shadow:0 4px 18px #0007}
@@ -214,7 +214,6 @@ body.provider-mode.has-source-picker .site-view{top:calc(112px + var(--top))}
 <symbol id="i-home" viewBox="0 0 24 24"><path d="m3 11 9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></symbol>
 <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
 <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.500 4.500 4.500L19 7.500"/></symbol>
-<symbol id="i-cast" viewBox="0 0 24 24"><path d="M3 8V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6M3 12a8 8 0 0 1 8 8M3 16a4 4 0 0 1 4 4M3 20h.01"/></symbol>
 </defs></svg>
 
 <header class="appbar"><div class="wrap">
@@ -259,7 +258,6 @@ body.provider-mode.has-source-picker .site-view{top:calc(112px + var(--top))}
 </aside></div>
 
 <div class="popup" id="popup">
- <button data-action="Cast"><svg><use href="#i-cast"/></svg>Cast</button>
  <button data-action="Settings"><svg><use href="#i-gear"/></svg>Settings</button>
  <button data-action="Restart"><svg><use href="#i-refresh"/></svg>Restart</button>
  <button data-action="Exit"><svg><use href="#i-exit"/></svg>Exit</button>
@@ -278,10 +276,10 @@ body.provider-mode.has-source-picker .site-view{top:calc(112px + var(--top))}
 const items=[]; // No placeholder posters or unlinked catalogue entries.
 
 const $=id=>document.getElementById(id);
-// Best-effort popup protection for links/scripts opened by Movie Hub itself.
+// Best-effort popup protection for links/scripts opened by Skullcane itself.
 // The embedded providers are cross-origin, so only a native WebView can filter
 // every request or redirect made inside those third-party pages.
-try{window.open=function(){toast('Popup blocked by Movie Hub');return null}}catch(e){}
+try{window.open=function(){toast('Popup blocked by Skullcane');return null}}catch(e){}
 
 const store={get(k,d){try{const v=localStorage.getItem('mh_'+k);return v?JSON.parse(v):d}catch(e){return d}},set(k,v){try{localStorage.setItem('mh_'+k,JSON.stringify(v))}catch(e){}}};
 const state={page:'Movies',tab:'TRENDING',sort:'default',hideSeen:false,
@@ -292,7 +290,7 @@ let adultUnlocked=false;
 const adultLockKey='mh_adult_password_v1';
 function readAdultLock(){try{return JSON.parse(localStorage.getItem(adultLockKey)||'null')}catch(e){return null}}
 function bytesToHex(bytes){return Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('')}
-async function hashAdultPassword(password,salt){if(!crypto?.subtle)throw new Error('Secure password storage is unavailable in this browser. Open Movie Hub in a modern Android WebView or browser.');const data=new TextEncoder().encode(salt+'|'+password);return bytesToHex(await crypto.subtle.digest('SHA-256',data))}
+async function hashAdultPassword(password,salt){if(!crypto?.subtle)throw new Error('Secure password storage is unavailable in this browser. Open Skullcane in a modern Android WebView or browser.');const data=new TextEncoder().encode(salt+'|'+password);return bytesToHex(await crypto.subtle.digest('SHA-256',data))}
 async function verifyAdultPassword(password){const rec=readAdultLock();if(!rec)return false;return (await hashAdultPassword(password,rec.salt))===rec.hash}
 function randomSalt(){const b=new Uint8Array(16);crypto.getRandomValues(b);return bytesToHex(b)}
 function adultAccessPrompt(){const rec=readAdultLock();if(!rec){openSheet(`<h2>Create Favourites password</h2><p>Create a password to lock this section. Letters, numbers, full stops, commas and other characters are accepted.</p><div style="display:block;width:100%"><input id="adultPass1" type="password" autocomplete="new-password" placeholder="Create password" style="width:100%;padding:13px;border-radius:12px;border:1px solid var(--stroke);background:var(--glass2);color:var(--text);font:inherit"></div><input id="adultPass2" type="password" autocomplete="new-password" placeholder="Confirm password" style="width:100%;margin-top:9px;padding:13px;border-radius:12px;border:1px solid var(--stroke);background:var(--glass2);color:var(--text);font:inherit"><button class="btn primary" id="adultCreate" style="width:100%;margin-top:12px">Create password</button>`);$('adultCreate').onclick=async()=>{const a=$('adultPass1').value,b=$('adultPass2').value;if(!a)return toast('Enter a password');if(a.length>1024)return toast('Password is too long (maximum 1024 characters)');if(a!==b)return toast('Passwords do not match');try{const salt=randomSalt(),hash=await hashAdultPassword(a,salt);localStorage.setItem(adultLockKey,JSON.stringify({salt,hash}));closeSheet();adultUnlocked=true;enterAdultZone()}catch(e){toast(e.message)}};return}
@@ -457,7 +455,7 @@ function render(){
   if(choices.length>1||LOCKED.includes(state.page)){let picker=$('sourcePicker');if(!picker){picker=document.createElement('div');picker.id='sourcePicker';picker.className='source-picker';$('siteView').before(picker)}document.body.classList.add('has-source-picker');picker.innerHTML='';choices.forEach(src=>{const b=document.createElement('button');b.className='btn '+(src.id===activeSource.id?'primary':'ghost');b.textContent=src.name;b.setAttribute('aria-pressed',src.id===activeSource.id?'true':'false');b.onclick=()=>{activeSources[state.page]=src.id;saveSources();render()};picker.appendChild(b)});if(LOCKED.includes(state.page)){const lockedPage=state.page;const manage=document.createElement('button');manage.className='btn ghost';manage.textContent='Manage '+catLabel(lockedPage)+' Links';manage.onclick=()=>setPage(MANAGE_PAGE[lockedPage],true);picker.appendChild(manage)}}else{const old=$('sourcePicker');if(old)old.remove();document.body.classList.remove('has-source-picker')}
   // Some providers reject iframe embedding with X-Frame-Options or CSP.
   // Open known frame-blocking providers as top-level pages in this WebView.
-  // Android Back should return to the Movie Hub page in WebView history.
+  // Android Back should return to the Skullcane page in WebView history.
   // Providers that block iframes (YouTube etc.) open directly as a full page.
   if(needsTopLevel(activeSource)){
    frame.src='about:blank';delete frame.dataset.loadedUrl;
@@ -557,26 +555,19 @@ function openPlayer(x,u,h){
  p.querySelector('button').onclick=()=>{f.src='about:blank';p.remove()}}
 
 function settingsSheet(){
- const dns='dns.adguard-dns.com';
  openSheet(`<h2>Settings</h2>
  <div class="sh">Appearance</div>
  <div class="opt" id="themes">${[['dark','Dark'],['light','Light'],['system','System']].map(([k,l])=>`<button class="btn ghost${state.theme===k?' active':''}" data-t="${k}">${l}</button>`).join('')}</div>
  <div class="sh">Ad Shield</div>
  <div class="tog" id="tStrict"><span>Only play from approved hosts</span><div class="sw${state.strict?' on':''}"></div></div>
- <p class="hint">Movie Hub blocks iframe pop-ups and prevents embedded pages from taking over the app or opening top-level redirects. This is best-effort protection: third-party pages can still load ads or redirect within their own frame. Full request-level filtering requires a native Android WebView.</p>
  <div class="sh">Approved hosts</div><div id="hList"></div>
- <div class="hr"><input class="inp" id="hIn" placeholder="example.com" autocapitalize="off"><button class="btn ghost" id="hAdd">Add</button></div>
- <div class="sh">DNS ad blocker</div>
- <p class="hint">A web page can't change your phone's DNS, so set this once on your device. It then blocks ads inside every app and browser, including the players here.</p>
- <div class="hl"><span class="code">${dns}</span><button id="cpy" aria-label="Copy"><svg><use href="#i-list"/></svg></button></div>
- <ol class="st"><li>Android: Settings → Network → Private DNS</li><li>Choose "Private DNS provider hostname"</li><li>Paste the hostname above and save</li></ol>
- <p class="hint">iPhone: install the AdGuard DNS profile from adguard-dns.io. Browsers: Firefox or Brave with uBlock Origin also work.</p>`);
+ <div class="hr"><input class="inp" id="hIn" placeholder="example.com" autocapitalize="off"><button class="btn ghost" id="hAdd">Add</button></div>`);
  document.querySelectorAll('#themes button').forEach(b=>b.onclick=()=>{state.theme=b.dataset.t;saveSettings();applyTheme();document.querySelectorAll('#themes button').forEach(x=>x.classList.toggle('active',x===b))});
  const list=()=>{const l=$('hList');l.innerHTML='';if(!state.hosts.size){l.innerHTML='<p class="hint">None yet. Hosts you allow will show up here.</p>';return}
   [...state.hosts].forEach(h=>{const r=document.createElement('div');r.className='hl';r.innerHTML='<span></span><button aria-label="Remove">'+ICON('close')+'</button>';r.firstChild.textContent=h;r.querySelector('button').onclick=()=>{state.hosts.delete(h);saveSettings();list()};l.appendChild(r)})};list();
  $('tStrict').onclick=()=>{state.strict=!state.strict;saveSettings();$('tStrict').querySelector('.sw').classList.toggle('on',state.strict)};
  $('hAdd').onclick=()=>{let v=$('hIn').value.trim().toLowerCase().replace(/^https?:\/\//,'').split('/')[0];if(!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(v))return toast('Enter a domain like example.com');if(isBlocked(v))return toast('That domain is a known ad network');state.hosts.add(v);saveSettings();$('hIn').value='';list()};
- $('cpy').onclick=()=>{try{navigator.clipboard.writeText(dns).then(()=>toast('Hostname copied'),()=>toast(dns))}catch(e){toast(dns)}}}
+}
 
 function filterSheet(){
  const o=[['default','Default'],['az','A–Z'],['newest','Newest']];
@@ -627,7 +618,6 @@ document.querySelectorAll('.ni').forEach(n=>n.onclick=()=>{const p=n.dataset.pag
  else setPage(p)});
 document.querySelectorAll('#popup button').forEach(b=>b.onclick=()=>{$('popup').classList.remove('show');const a=b.dataset.action;
  if(a==='Restart'){$('searchInput').value='';toggleSearch(false);state.sort='default';state.hideSeen=false;state.tab='TRENDING';document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',i===0));setPage('Movies');toast('App restarted.')}
- else if(a==='Cast')toast('Casting support can be added in the Android version.');
  else if(a==='Settings')settingsSheet();
  else info('Exit','You can close this browser tab to exit the app.')});
 document.querySelectorAll('.bn').forEach(b=>b.onclick=()=>{const n=b.dataset.nav;

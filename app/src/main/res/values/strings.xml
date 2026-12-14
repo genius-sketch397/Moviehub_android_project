@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Movie Hub</string>
+    <string name="app_name">Skullcane</string>
     <string name="redirect_title">Redirect blocked</string>
     <string name="redirect_msg">This page is trying to open another site (%1$s) without you tapping a link. Allow it?</string>
     <string name="popup_title">Pop-up blocked</string>
@@ -30,12 +30,13 @@
     <string name="dl_share">Share</string>
     <string name="dl_save_copy">Save a copy to phone Downloads</string>
     <string name="dl_delete">Delete</string>
-    <string name="dl_copy_saved">Copy saved to Downloads/Movie Hub</string>
+    <string name="dl_copy_saved">Copy saved to Downloads/Skullcane</string>
     <string name="dl_copy_failed">Could not save a copy. Use Share on this Android version.</string>
     <string name="dl_cannot_play">This file cannot be played in the app. Try Open with another app.</string>
     <string name="videos_found">Download (%1$d)</string>
     <string name="videos_title">Videos found on this page</string>
     <string name="stream_label">Stream</string>
+    <string name="dash_label">DASH stream</string>
     <string name="stream_live">Live</string>
     <string name="stream_protected">Protected</string>
     <string name="stream_live_cannot">This is a live stream, which cannot be saved.</string>
@@ -85,6 +86,25 @@
     <string name="dl_active_title">Downloading: %1$s</string>
     <string name="dl_waiting_network">Starting or waiting for network…</string>
     <string name="dl_save">Save</string>
-    <string name="dl_saving">Saving to Downloads/Movie Hub…</string>
-    <string name="dl_saved_n">Saved %1$d of %2$d to Downloads/Movie Hub</string>
+    <string name="dl_saving">Saving to Downloads/Skullcane…</string>
+    <string name="dl_saved_n">Saved %1$d of %2$d to Downloads/Skullcane</string>
+    <string name="hls_can_resume">Open Downloads to resume it where it stopped.</string>
+    <string name="hls_unfinished_title">Unfinished: %1$s</string>
+    <string name="hls_unfinished_info">%1$d of %2$d parts saved. Resume continues from here.</string>
+    <string name="resume">Resume</string>
+    <string name="discard">Discard</string>
+    <string name="player_codec_unsupported">This phone cannot decode this video\'s format (for example HEVC/H.265). Try Open with another app.</string>
+    <string name="player_speed">Playback speed</string>
+    <string name="player_audio">Audio</string>
+    <string name="player_subtitles">Subtitles</string>
+    <string name="player_subtitles_short">CC</string>
+    <string name="player_audio_track_n">Audio track %1$d</string>
+    <string name="player_sub_track_n">Subtitle %1$d</string>
+    <string name="player_subs_off">Off</string>
+    <string name="player_subs_load">Load subtitle file…</string>
+    <string name="player_not_supported">not supported on this phone</string>
+    <string name="player_track_not_supported">This phone cannot decode that track, so it cannot be played here.</string>
+    <string name="player_no_audio">This video has no selectable audio tracks.</string>
+    <string name="player_sub_failed">Could not load that subtitle file.</string>
+    <string name="player_sub_loaded">Subtitles loaded.</string>
 </resources>
