@@ -112,13 +112,13 @@ class HlsService : Service() {
         ) {
             val app = ctx.applicationContext
             val id = java.util.UUID.randomUUID().toString()
-            Downloads.submit(app, name) { begin(app, url, referer, ua, name, maxHeight, id) }
+            Downloads.submit(app, name, isStream = true) { begin(app, url, referer, ua, name, maxHeight, id) }
         }
 
         /** Continues an unfinished stream download from where it stopped. */
         fun resume(ctx: Context, s: HlsResume.State) {
             val app = ctx.applicationContext
-            Downloads.submit(app, s.name) {
+            Downloads.submit(app, s.name, isStream = true) {
                 begin(app, s.playlistUrl, s.referer, s.ua, s.name, s.maxHeight, s.id)
             }
         }
@@ -150,7 +150,7 @@ class HlsService : Service() {
                 val shown = if (canResume) message + " " + app.getString(R.string.hls_can_resume) else message
                 HlsState.finish(shown)
                 val retry = HlsState.failedUrl
-                Downloads.jobFinished()
+                Downloads.jobFinished(isStream = true)
                 Handler(Looper.getMainLooper()).post {
                     val listener = failureListener
                     if (retry != null && listener != null) {
