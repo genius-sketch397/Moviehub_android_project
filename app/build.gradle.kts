@@ -38,3 +38,24 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-dash:1.4.1")
     implementation("androidx.media3:media3-ui:1.4.1")
 }
+
+ 
+// Decode the checked-in launcher artwork into an Android drawable before resource processing.
+val generatedIconResDir = layout.buildDirectory.dir("generated/res/skullcaneIcon")
+val generateSkullcaneIcon = tasks.register("generateSkullcaneIcon") {
+    val encodedIcon = file("src/main/icon/skullcane-icon.webp.b64")
+    inputs.file(encodedIcon)
+    val outputIcon = generatedIconResDir.map { it.file("drawable-nodpi/ic_launcher_art.webp") }
+    outputs.file(outputIcon)
+    doLast {
+        val destination = outputIcon.get().asFile
+        destination.parentFile.mkdirs()
+        destination.writeBytes(
+            java.util.Base64.getDecoder().decode(encodedIcon.readText().trim())
+        )
+    }
+}
+android.sourceSets.getByName("main").res.srcDir(generatedIconResDir)
+tasks.named("preBuild").configure {
+    dependsOn(generateSkullcaneIcon)
+}
