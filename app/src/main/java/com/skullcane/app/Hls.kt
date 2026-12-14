@@ -108,7 +108,7 @@ object Hls {
     }
 
     private const val MAX_PLAYLIST = 8 * 1024 * 1024
-    private const val THREADS = 6
+    private const val THREADS = 3
     private const val WINDOW = 12
     private const val CHECKPOINT_EVERY = 10
 
