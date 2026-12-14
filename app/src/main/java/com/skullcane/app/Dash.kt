@@ -76,7 +76,7 @@ object Dash {
 
     // ---------------------------------------------------------------- download
 
-    fun download(
+    internal fun download(
         ctx: Context,
         manifestUrl: String,
         text: String,
