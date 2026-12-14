@@ -23,6 +23,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.Callable
+import java.util.concurrent.atomic.AtomicLong
 
 object Downloads {
     private const val FOLDER = "Skullcane"
@@ -59,7 +62,7 @@ object Downloads {
 
     /** Queue a job; up to three jobs may run concurrently. */
     fun submit(ctx: Context, label: String, isStream: Boolean = false, begin: () -> Unit) {
-        synchronized(lock) { waiting.addLast(Job(label, isStream, begin)) }
+        synchronized(lock) { waiting.add(Job(label, isStream, begin)) }
         pumpQueue()
         val queued = synchronized(lock) { waiting.any { it.label == label } }
         if (queued) {
@@ -332,26 +335,149 @@ object Downloads {
     }
 
     private fun startDm(ctx: Context, url: String, userAgent: String?, mime: String?, referer: String?, base: String) {
+        val name = uniqueName(dir(ctx), base)
+        val p = Pending(url, userAgent, mime, referer, name)
+        activeFileName = name
+        activeDmId = -1L
+        httpMode = true
+        httpDone = 0L
+        httpTotal = 0L
+        cancelled = false
+        toast(ctx, "Downloading $name using up to 4 connections")
+        Thread {
+            try {
+                threadedHttpDownload(ctx, p)
+            } finally {
+                jobFinished(false)
+            }
+        }.start()
+    }
+
+    private fun openFollowingRedirect(startUrl: String, p: Pending, range: String? = null): HttpURLConnection {
+        var current = startUrl
+        var redirects = 0
+        while (true) {
+            val c = URL(current).openConnection() as HttpURLConnection
+            c.instanceFollowRedirects = false
+            c.connectTimeout = 20000
+            c.readTimeout = 60000
+            c.setRequestProperty("User-Agent", p.userAgent ?: "Mozilla/5.0")
+            c.setRequestProperty("Accept", "*/*")
+            c.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+            if (!p.referer.isNullOrBlank()) c.setRequestProperty("Referer", p.referer)
+            CookieManager.getInstance().getCookie(current)?.let { c.setRequestProperty("Cookie", it) }
+            if (range != null) c.setRequestProperty("Range", range)
+            val code = c.responseCode
+            if (code in 300..399 && redirects < 8) {
+                val location = c.getHeaderField("Location")
+                c.disconnect()
+                if (location.isNullOrBlank()) throw IOException("redirect without a location")
+                current = URL(URL(current), location).toString()
+                redirects++
+                continue
+            }
+            return c
+        }
+    }
+
+    /** Uses HTTP byte ranges for parallel chunks when the server supports them. */
+    private fun threadedHttpDownload(ctx: Context, p: Pending) {
+        val dir = dir(ctx)
+        val target = File(dir, p.name)
+        val temp = File(dir, p.name + ".part")
+        val chunks = ArrayList<File>()
+        var probe: HttpURLConnection? = null
         try {
-            val name = uniqueName(dir(ctx), base)
-            val req = DownloadManager.Request(Uri.parse(url))
-            if (!mime.isNullOrBlank()) req.setMimeType(mime)
-            CookieManager.getInstance().getCookie(url)?.let { req.addRequestHeader("Cookie", it) }
-            if (!userAgent.isNullOrBlank()) req.addRequestHeader("User-Agent", userAgent)
-            if (!referer.isNullOrBlank()) req.addRequestHeader("Referer", referer)
-            req.setTitle(name)
-            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            req.setDestinationInExternalFilesDir(ctx, Environment.DIRECTORY_DOWNLOADS, name)
-            val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            activeFileName = name
-            httpMode = false
-            val id = dm.enqueue(req)
-            pending[id] = Pending(url, userAgent, mime, referer, name)
-            activeDmId = id
-            toast(ctx, "Downloading $name (see Downloads in the menu)")
+            probe = openFollowingRedirect(p.url, p, "bytes=0-0")
+            val code = probe.responseCode
+            if (code !in 200..299) throw IOException("HTTP $code")
+            val rangeHeader = probe.getHeaderField("Content-Range")
+            val totalFromRange = Regex("/(\\d+)$").find(rangeHeader ?: "")?.groupValues?.get(1)?.toLongOrNull()
+            val supportsRanges = code == HttpURLConnection.HTTP_PARTIAL && totalFromRange != null && totalFromRange > 1L
+            if (!supportsRanges) {
+                // A server that ignores Range may already be sending the full response.
+                val total = probe.contentLengthLong
+                httpTotal = total
+                probe.inputStream.use { input ->
+                    temp.outputStream().use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            if (cancelled) throw IOException("cancelled")
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            output.write(buffer, 0, n)
+                            httpDone += n
+                        }
+                    }
+                }
+            } else {
+                val total = totalFromRange!!
+                httpTotal = total
+                probe.disconnect()
+                probe = null
+                val workers = minOf(4L, total).toInt()
+                val executor = Executors.newFixedThreadPool(workers)
+                try {
+                    val tasks = (0 until workers).map { index ->
+                        Callable<File> {
+                            val start = total * index / workers
+                            val end = (total * (index + 1) / workers) - 1L
+                            val part = File(dir, p.name + ".part" + index)
+                            chunks.add(part)
+                            val c = openFollowingRedirect(p.url, p, "bytes=$start-$end")
+                            try {
+                                if (c.responseCode != HttpURLConnection.HTTP_PARTIAL) {
+                                    throw IOException("Server stopped supporting byte ranges")
+                                }
+                                c.inputStream.use { input ->
+                                    part.outputStream().use { output ->
+                                        val buffer = ByteArray(64 * 1024)
+                                        var received = 0L
+                                        while (true) {
+                                            if (cancelled) throw IOException("cancelled")
+                                            val n = input.read(buffer)
+                                            if (n < 0) break
+                                            output.write(buffer, 0, n)
+                                            received += n
+                                            httpDone += n
+                                        }
+                                        if (received != end - start + 1L) {
+                                            throw IOException("Incomplete range received")
+                                        }
+                                    }
+                                }
+                                part
+                            } finally {
+                                c.disconnect()
+                            }
+                        }
+                    }
+                    executor.invokeAll(tasks).forEach { it.get() }
+                } finally {
+                    executor.shutdownNow()
+                }
+                temp.outputStream().use { output ->
+                    chunks.forEach { part -> part.inputStream().use { it.copyTo(output) } }
+                }
+            }
+            if (cancelled) throw IOException("cancelled")
+            if (!temp.renameTo(target)) throw IOException("could not finalize downloaded file")
+            toast(ctx, "Download finished: ${p.name}")
         } catch (e: Exception) {
-            toast(ctx, "Download failed: " + (e.message ?: "unknown error"))
-            jobFinished(false)
+            temp.delete()
+            chunks.forEach { it.delete() }
+            if (!cancelled) {
+                val msg = "Download failed: " + (e.message ?: "unknown error")
+                val listener = failureListener
+                if (listener != null) {
+                    Handler(Looper.getMainLooper()).post { listener(msg, p.referer, p.url, p.userAgent) }
+                } else {
+                    toast(ctx, msg)
+                }
+            }
+        } finally {
+            probe?.disconnect()
+            chunks.forEach { it.delete() }
         }
     }
 
