@@ -71,7 +71,7 @@ object Hls {
 
     class Unsupported(message: String, val canRetryElsewhere: Boolean = true) : Exception(message)
 
-    class HttpException(val code: Int) : IOException("HTTP $code")
+    class HttpException(val code: Int, val retryAfterMs: Long = 0L) : IOException("HTTP $code")
 
     /** What a quick look at a playlist tells us; shown in the list of detected videos. */
     class StreamInfo(
@@ -850,8 +850,9 @@ object Hls {
                 continue
             }
             if (code !in 200..299) {
+                val retryAfter = c.getHeaderField("Retry-After")?.trim()?.toLongOrNull()?.let { it * 1000L } ?: 0L
                 c.disconnect()
-                throw HttpException(code)
+                throw HttpException(code, retryAfter)
             }
             return c
         }
@@ -899,15 +900,36 @@ object Hls {
         }
     }
 
+    /** When the server says "slow down" (429/503), every download thread waits until this time. */
+    @Volatile
+    private var pauseUntil = 0L
+
+    private fun waitIfPaused() {
+        while (true) {
+            val d = pauseUntil - System.currentTimeMillis()
+            if (d <= 0L) return
+            if (HlsState.cancel) throw Unsupported("Cancelled.", false)
+            Thread.sleep(minOf(d, 500L))
+        }
+    }
+
     private fun fetchWithRetry(url: String, range: LongArray?, ua: String?, referer: String?): ByteArray {
         var lastError: IOException? = null
-        for (attempt in 1..4) {
+        for (attempt in 1..8) {
             if (HlsState.cancel) throw Unsupported("Cancelled.", false)
+            waitIfPaused()
             try {
                 return fetchRange(url, range, ua, referer)
             } catch (e: HttpException) {
-                // 4xx answers will not change by asking again (except "slow down" ones).
-                if (e.code in 400..499 && e.code != 408 && e.code != 429) throw e
+                if (e.code == 429 || e.code == 503) {
+                    // Rate limited: pause all threads, longer each time (or as long as the server asks).
+                    val wait = maxOf(e.retryAfterMs, minOf(30000L, 2000L shl (attempt - 1).coerceAtMost(4)))
+                    pauseUntil = maxOf(pauseUntil, System.currentTimeMillis() + wait)
+                    lastError = e
+                    continue
+                }
+                // Other 4xx answers will not change by asking again (except a timeout).
+                if (e.code in 400..499 && e.code != 408) throw e
                 lastError = e
             } catch (e: IOException) {
                 lastError = e
