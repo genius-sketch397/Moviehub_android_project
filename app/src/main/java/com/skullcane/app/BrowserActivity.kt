@@ -615,7 +615,10 @@ class BrowserActivity : AppCompatActivity() {
             }
         }
         // Chunk files that sit next to a DASH manifest are its parts, not separate videos.
-        val dashDirs = all.filter { it.dash }.map { it.url.substringBefore('?').substringBeforeLast('/') + "/" }
+        // A manifest at the site's root folder says nothing about which files are its parts, so skip those.
+        val dashDirs = all.filter { it.dash }
+            .map { it.url.substringBefore('?').substringBeforeLast('/') + "/" }
+            .filter { (Uri.parse(it).path ?: "").length > 1 }
         return all.filter { d ->
             d.key !in hidden && (d.stream || dashDirs.none { d.url.startsWith(it) })
         }
@@ -642,6 +645,7 @@ class BrowserActivity : AppCompatActivity() {
         tags.add(getString(if (d.dash) R.string.dash_label else R.string.stream_label))
         if (info != null) {
             if ((info.master || d.dash) && info.heights.isNotEmpty()) tags.add(info.heights.first().toString() + "p")
+            info.codec?.let { tags.add(it) }
             if (info.durationSec >= 1) tags.add(formatDuration(info.durationSec))
             if (info.live) tags.add(getString(R.string.stream_live))
             if (info.unsupported != null) tags.add(getString(R.string.stream_protected))

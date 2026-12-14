@@ -106,62 +106,20 @@
         </LinearLayout>
     </LinearLayout>
 
-    <LinearLayout
-        android:id="@+id/activeBar"
+    <ScrollView
+        android:id="@+id/jobsScroll"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="#1A1F33"
-        android:orientation="vertical"
-        android:padding="14dp"
+        android:fillViewport="false"
+        android:overScrollMode="ifContentScrolls"
         android:visibility="gone">
 
-        <TextView
-            android:id="@+id/activeTitle"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:ellipsize="end"
-            android:maxLines="2"
-            android:textColor="@color/text"
-            android:textSize="15sp"
-            android:textStyle="bold" />
-
-        <ProgressBar
-            android:id="@+id/activeProgress"
-            style="?android:attr/progressBarStyleHorizontal"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:progressTint="@color/accent" />
-
-        <TextView
-            android:id="@+id/activeInfo"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:textColor="@color/muted"
-            android:textSize="13sp" />
-
         <LinearLayout
+            android:id="@+id/jobsBox"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:gravity="end"
-            android:orientation="horizontal">
-
-            <Button
-                android:id="@+id/activeClear"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="@string/dl_clear_queue"
-                android:textColor="@color/muted"
-                android:visibility="gone" />
-
-            <Button
-                android:id="@+id/activeButton"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:textColor="@color/accent" />
-        </LinearLayout>
-    </LinearLayout>
+            android:orientation="vertical" />
+    </ScrollView>
 
     <FrameLayout
         android:layout_width="match_parent"

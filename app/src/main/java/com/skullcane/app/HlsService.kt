@@ -1,5 +1,6 @@
 package com.skullcane.app
 
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -11,72 +12,53 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.text.format.Formatter
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
 
 /**
- * Stream downloads run on their own thread (started in [start]), so they never depend on this
- * service. The service only keeps the app alive in the background and shows the notification.
+ * Keeps the app alive while downloads run and shows one notification for all of them (with a
+ * "Pause all" button). The downloads themselves run on their own threads (see [DownloadCenter]),
+ * so they never depend on this service.
  */
 class HlsService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val name = intent?.getStringExtra(EXTRA_NAME) ?: "video"
+        val app = applicationContext
+        when (intent?.action) {
+            ACTION_PAUSE_ALL -> DownloadCenter.pauseAll()
+            ACTION_RESUME_ALL -> DownloadCenter.resumeAll(app)
+        }
+        ensureChannel(this)
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.createNotificationChannel(
-            NotificationChannel(CHANNEL, getString(R.string.app_name), NotificationManager.IMPORTANCE_LOW)
-        )
-        val builder = NotificationCompat.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle(name)
-            .setContentText(getString(R.string.hls_starting))
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setProgress(0, 0, true)
+
+        val first = activeNotification(this, DownloadCenter.visible())
         if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIF_ID, builder.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            startForeground(NOTIF_ID, first, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
-            startForeground(NOTIF_ID, builder.build())
+            startForeground(NOTIF_ID, first)
         }
 
-        val service = this
         val gen = ++generation
         val handler = Handler(Looper.getMainLooper())
         handler.post(object : Runnable {
             override fun run() {
                 if (gen != generation) return
-                builder.setContentTitle(HlsState.name.ifEmpty { name })
-                if (HlsState.active) {
-                    val total = HlsState.total
-                    if (total > 0) {
-                        builder.setProgress(total, HlsState.done, false)
-                            .setContentText(HlsState.phase + ": " + HlsState.done + " / " + total)
-                    } else {
-                        builder.setProgress(0, 0, true).setContentText(HlsState.phase)
-                    }
-                    nm.notify(NOTIF_ID, builder.build())
+                val jobs = DownloadCenter.visible()
+                val busy = jobs.any { it.status == JobStatus.RUNNING || it.status == JobStatus.QUEUED }
+                if (busy) {
+                    jobs.filter { it.status == JobStatus.RUNNING }.forEach { it.sample() }
+                    nm.notify(NOTIF_ID, activeNotification(this@HlsService, jobs))
                     handler.postDelayed(this, 1000L)
                 } else {
                     stopForeground(Service.STOP_FOREGROUND_DETACH)
-                    val done = NotificationCompat.Builder(service, CHANNEL)
-                        .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                        .setContentTitle(name)
-                        .setContentText(HlsState.lastMessage)
-                        .setAutoCancel(true)
-                    val failed = HlsState.failedUrl
-                    if (failed != null) {
-                        val intent = ExternalDownloader.intentFor(failed, HlsState.failedReferer, HlsState.failedUa)
-                            .firstOrNull { it.resolveActivity(service.packageManager) != null }
-                            ?: ExternalDownloader.intentFor(failed, HlsState.failedReferer, HlsState.failedUa).first()
-                        done.addAction(
-                            0, getString(R.string.send_to_1dm),
-                            PendingIntent.getActivity(service, 1, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-                        )
+                    if (jobs.any { it.status == JobStatus.PAUSED }) {
+                        nm.notify(NOTIF_ID, pausedNotification(this@HlsService))
+                    } else {
+                        nm.cancel(NOTIF_ID)
                     }
-                    nm.notify(NOTIF_ID, done.build())
                     stopSelf()
                 }
             }
@@ -87,7 +69,8 @@ class HlsService : Service() {
     companion object {
         private const val CHANNEL = "streams"
         private const val NOTIF_ID = 4242
-        private const val EXTRA_NAME = "name"
+        const val ACTION_PAUSE_ALL = "com.skullcane.app.PAUSE_ALL"
+        const val ACTION_RESUME_ALL = "com.skullcane.app.RESUME_ALL"
 
         @Volatile
         private var generation = 0
@@ -96,11 +79,7 @@ class HlsService : Service() {
         @Volatile
         var failureListener: ((String, String, String?, String?) -> Unit)? = null
 
-        private fun markFailed(url: String, referer: String?, ua: String?) {
-            HlsState.failedUrl = url
-            HlsState.failedReferer = referer
-            HlsState.failedUa = ua
-        }
+        // ------------------------------------------------------------ starting stream downloads
 
         fun start(
             ctx: Context,
@@ -112,45 +91,43 @@ class HlsService : Service() {
         ) {
             val app = ctx.applicationContext
             val id = java.util.UUID.randomUUID().toString()
-            Downloads.submit(app, name, isStream = true) { begin(app, url, referer, ua, name, maxHeight, id) }
+            DownloadCenter.submit(app, streamJob(app, id, url, referer, ua, name, maxHeight))
         }
 
-        /** Continues an unfinished stream download from where it stopped. */
-        fun resume(ctx: Context, s: HlsResume.State) {
-            val app = ctx.applicationContext
-            Downloads.submit(app, s.name, isStream = true) {
-                begin(app, s.playlistUrl, s.referer, s.ua, s.name, s.maxHeight, s.id)
-            }
-        }
+        /** A stream download that was stopped earlier; it appears as paused until resumed. */
+        fun jobFor(app: Context, s: HlsResume.State): Job =
+            streamJob(app, s.id, s.playlistUrl, s.referer, s.ua, s.name, s.maxHeight)
 
-        private fun begin(
+        private fun streamJob(
             app: Context,
+            id: String,
             url: String,
             referer: String?,
             ua: String?,
             name: String,
-            maxHeight: Int,
-            resumeId: String
-        ) {
-            HlsState.begin(name)
-
-            // The download itself: plain background thread, independent of the service.
-            Thread {
-                val message: String = try {
-                    val file = Hls.download(app, url, referer, ua, name, maxHeight, resumeId) { _, _ -> }
-                    app.getString(R.string.hls_done, file.name) + HlsState.note
+            maxHeight: Int
+        ): Job = Job(
+            id = id,
+            name = name,
+            isStream = true,
+            runner = { job ->
+                try {
+                    val file = Hls.download(app, url, referer, ua, name, maxHeight, id, job) { _, _ -> }
+                    app.getString(R.string.hls_done, file.name) + job.note
+                } catch (e: Hls.Paused) {
+                    throw e
                 } catch (e: Hls.Unsupported) {
-                    if (e.canRetryElsewhere) markFailed(url, referer, ua)
-                    e.message ?: app.getString(R.string.hls_failed)
+                    if (e.canRetryElsewhere && !job.cancel) job.markFailed(url, referer, ua)
+                    throw e
                 } catch (e: Throwable) {
-                    markFailed(url, referer, ua)
-                    app.getString(R.string.hls_failed_why, e.message ?: e.javaClass.simpleName)
+                    if (!job.cancel) job.markFailed(url, referer, ua)
+                    throw e
                 }
-                val canResume = HlsResume.load(app, resumeId) != null
-                val shown = if (canResume) message + " " + app.getString(R.string.hls_can_resume) else message
-                HlsState.finish(shown)
-                val retry = HlsState.failedUrl
-                Downloads.jobFinished(isStream = true)
+            },
+            hasSavedState = { HlsResume.load(app, id) != null },
+            discard = { HlsResume.load(app, id)?.let { HlsResume.discard(app, it) } },
+            onFailed = { job, shown ->
+                val retry = job.failedUrl
                 Handler(Looper.getMainLooper()).post {
                     val listener = failureListener
                     if (retry != null && listener != null) {
@@ -159,20 +136,105 @@ class HlsService : Service() {
                         Toast.makeText(app, shown, Toast.LENGTH_LONG).show()
                     }
                 }
-            }.start()
+            }
+        )
 
-            // Keep-alive and notification. If this cannot start, the download still runs.
-            try {
-                ContextCompat.startForegroundService(
-                    app,
-                    Intent(app, HlsService::class.java).putExtra(EXTRA_NAME, name)
+        // ------------------------------------------------------------ notifications
+
+        private fun ensureChannel(ctx: Context) {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL, ctx.getString(R.string.app_name), NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+
+        private fun openDownloads(ctx: Context): PendingIntent = PendingIntent.getActivity(
+            ctx, 0, Intent(ctx, DownloadsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        private fun serviceAction(ctx: Context, action: String, code: Int): PendingIntent =
+            PendingIntent.getForegroundService(
+                ctx, code, Intent(ctx, HlsService::class.java).setAction(action),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+
+        private fun activeNotification(ctx: Context, jobs: List<Job>): Notification {
+            val running = jobs.filter { it.status == JobStatus.RUNNING }
+            val queued = jobs.filter { it.status == JobStatus.QUEUED }
+            val total = running.size + queued.size
+            val b = NotificationCompat.Builder(ctx, CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(openDownloads(ctx))
+                .addAction(0, ctx.getString(R.string.svc_pause_all), serviceAction(ctx, ACTION_PAUSE_ALL, 1))
+
+            if (running.isEmpty()) {
+                return b.setContentTitle(ctx.getString(R.string.svc_title_n, total))
+                    .setContentText(ctx.getString(R.string.hls_starting))
+                    .setProgress(0, 0, true)
+                    .build()
+            }
+            val speed = running.sumOf { it.speed }
+            val percents = running.map { it.percent() }.filter { it >= 0 }
+            val average = if (percents.isEmpty()) -1 else percents.average().toInt()
+            val speedText = if (speed > 0) Formatter.formatShortFileSize(ctx, speed) + "/s" else ""
+            val single = running.size == 1 && queued.isEmpty()
+
+            val text = when {
+                single && !running[0].phase.startsWith("Downloading") && running[0].phase.isNotEmpty() -> running[0].phase
+                else -> listOf(if (average >= 0) "$average%" else "", speedText).filter { it.isNotEmpty() }.joinToString("  \u2022  ")
+            }
+            b.setContentTitle(if (single) running[0].name else ctx.getString(R.string.svc_title_n, total))
+                .setContentText(text.ifEmpty { ctx.getString(R.string.hls_starting) })
+            if (average >= 0) b.setProgress(100, average, false) else b.setProgress(0, 0, true)
+            if (!single) {
+                val style = NotificationCompat.InboxStyle()
+                for (j in running.take(5)) {
+                    val p = j.percent()
+                    style.addLine(j.name + (if (p >= 0) "  $p%" else ""))
+                }
+                if (queued.isNotEmpty()) style.addLine(ctx.getString(R.string.svc_waiting_n, queued.size))
+                b.setStyle(style)
+            }
+            return b.build()
+        }
+
+        private fun pausedNotification(ctx: Context): Notification =
+            NotificationCompat.Builder(ctx, CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle(ctx.getString(R.string.svc_paused_title))
+                .setContentText(ctx.getString(R.string.svc_paused_text))
+                .setContentIntent(openDownloads(ctx))
+                .addAction(0, ctx.getString(R.string.resume), serviceAction(ctx, ACTION_RESUME_ALL, 2))
+                .setAutoCancel(false)
+                .build()
+
+        /** A separate notification when a download ends, so it is still there after the progress one goes away. */
+        fun notifyFinished(ctx: Context, job: Job, text: String, failed: Boolean) {
+            ensureChannel(ctx)
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val b = NotificationCompat.Builder(ctx, CHANNEL)
+                .setSmallIcon(if (failed) android.R.drawable.stat_notify_error else android.R.drawable.stat_sys_download_done)
+                .setContentTitle(job.name)
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setAutoCancel(true)
+                .setContentIntent(openDownloads(ctx))
+            val failedUrl = job.failedUrl
+            if (failed && failedUrl != null) {
+                val intents = ExternalDownloader.intentFor(failedUrl, job.failedReferer, job.failedUa)
+                val intent = intents.firstOrNull { it.resolveActivity(ctx.packageManager) != null } ?: intents.first()
+                b.addAction(
+                    0, ctx.getString(R.string.send_to_1dm),
+                    PendingIntent.getActivity(
+                        ctx, 3 + (job.id.hashCode() and 0xff), intent,
+                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                    )
                 )
-            } catch (e: Exception) {
-                // Progress is still shown under Downloads.
             }
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(app, R.string.hls_started, Toast.LENGTH_LONG).show()
-            }
+            nm.notify(6000 + (job.id.hashCode() and 0xfff), b.build())
         }
     }
 }

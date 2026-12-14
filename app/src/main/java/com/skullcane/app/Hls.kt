@@ -22,46 +22,6 @@ import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-/** Progress of the current stream download, readable from any screen. */
-object HlsState {
-    @Volatile var active = false
-    @Volatile var name = ""
-    @Volatile var phase = ""
-    @Volatile var done = 0
-    @Volatile var bytes = 0L
-    @Volatile var total = 0
-    @Volatile var cancel = false
-    @Volatile var lastBeat = 0L
-    @Volatile var lastMessage = ""
-    @Volatile var note = ""
-    @Volatile var failedUrl: String? = null
-    @Volatile var failedReferer: String? = null
-    @Volatile var failedUa: String? = null
-
-    fun begin(n: String) {
-        name = n
-        phase = "Starting"
-        done = 0
-        bytes = 0L
-        total = 0
-        cancel = false
-        lastMessage = ""
-        note = ""
-        failedUrl = null
-        lastBeat = System.currentTimeMillis()
-        active = true
-    }
-
-    fun beat() {
-        lastBeat = System.currentTimeMillis()
-    }
-
-    fun finish(message: String) {
-        lastMessage = message
-        active = false
-    }
-}
-
 /**
  * Saves HLS (.m3u8) streams: picks a quality, downloads the segments in parallel, decrypts AES-128
  * streams, merges separate audio tracks and rewraps the result as a single .mp4 where possible.
@@ -71,7 +31,10 @@ object Hls {
 
     class Unsupported(message: String, val canRetryElsewhere: Boolean = true) : Exception(message)
 
-    class HttpException(val code: Int, val retryAfterMs: Long = 0L) : IOException("HTTP $code")
+    class HttpException(val code: Int) : IOException("HTTP $code")
+
+    /** Thrown inside a download to stop it on purpose after saving where it got to. */
+    class Paused : Exception("Paused.")
 
     /** What a quick look at a playlist tells us; shown in the list of detected videos. */
     class StreamInfo(
@@ -80,7 +43,8 @@ object Hls {
         val live: Boolean,
         val unsupported: String?,
         val durationSec: Double,
-        val children: List<String>
+        val children: List<String>,
+        val codec: String? = null
     )
 
     private class Variant(
@@ -88,7 +52,8 @@ object Hls {
         val bandwidth: Long,
         val height: Int,
         val audioGroup: String?,
-        val hasAudioCodec: Boolean?
+        val hasAudioCodec: Boolean?,
+        val codecs: String? = null
     )
     private class Rendition(val url: String, val isDefault: Boolean)
     private class Master(val variants: List<Variant>, val audio: Map<String, List<Rendition>>, val children: List<String>)
@@ -103,13 +68,17 @@ object Hls {
         val raw: Boolean = false
     )
 
-    internal class Session(val ua: String?, val referer: String?) {
+    internal class Session(val ua: String?, val referer: String?, val job: Job) {
         val keys = ConcurrentHashMap<String, ByteArray>()
     }
 
     private const val MAX_PLAYLIST = 8 * 1024 * 1024
-    private const val THREADS = 3
-    private const val WINDOW = 12
+    private const val THREADS = 12
+    private const val MIN_WINDOW = 4
+    private const val MAX_WINDOW = 24
+
+    /** Segments waiting in memory to be written in order: sized so that three downloads stay light on RAM. */
+    private const val BUFFER_BUDGET = 48L * 1024 * 1024
     private const val CHECKPOINT_EVERY = 10
 
     /** A file name nobody is using, counting unfinished ".part" files of earlier downloads too. */
@@ -135,7 +104,8 @@ object Hls {
             if (text.contains("#EXT-X-STREAM-INF")) {
                 val m = parseMaster(text, playlistUrl)
                 val heights = m.variants.map { it.height }.filter { it > 0 }.distinct().sortedDescending()
-                StreamInfo(true, heights, false, null, 0.0, m.children)
+                val best = m.variants.maxWithOrNull(compareBy<Variant>({ it.height }, { it.bandwidth }))
+                StreamInfo(true, heights, false, null, 0.0, m.children, Dash.codecLabel(best?.codecs))
             } else {
                 var unsupported: String? = null
                 try {
@@ -165,12 +135,13 @@ object Hls {
         referer: String?,
         ua: String?,
         baseName: String,
-        maxHeight: Int = Int.MAX_VALUE,
-        resumeId: String? = null,
+        maxHeight: Int,
+        resumeId: String?,
+        job: Job,
         onProgress: (Int, Int) -> Unit
     ): File {
         try {
-            val result = downloadInner(ctx, playlistUrl, referer, ua, baseName, maxHeight, resumeId, onProgress)
+            val result = downloadInner(ctx, playlistUrl, referer, ua, baseName, maxHeight, resumeId, job, onProgress)
             if (resumeId != null) HlsResume.delete(ctx, resumeId)
             return result
         } catch (e: HttpException) {
@@ -192,12 +163,13 @@ object Hls {
         baseName: String,
         maxHeight: Int,
         resumeId: String?,
+        job: Job,
         onProgress: (Int, Int) -> Unit
     ): File {
-        val session = Session(ua, referer)
+        val session = Session(ua, referer, job)
         var url = playlistUrl
-        HlsState.phase = "Reading playlist"
-        HlsState.beat()
+        job.phase = "Reading playlist"
+        job.beat()
         var text = clean(fetchText(url, ua, referer))
         if (!text.startsWith("#EXTM3U")) {
             if (Dash.isManifest(text)) {
@@ -287,16 +259,17 @@ object Hls {
         } else {
             null
         }
+        job.hidden = firstName
         val videoPart = File(dir, "$firstName.part")
         val audioPart = File(dir, "$firstName.audio.part")
 
-        HlsState.total = totalSegs
-        HlsState.done = startVideo
-        HlsState.phase = if (startVideo + startAudio > 0) "Resuming" else "Downloading"
+        job.total = totalSegs
+        job.done = startVideo
+        job.phase = if (startVideo + startAudio > 0) "Resuming" else "Downloading"
         if (startVideo + startAudio > 0) {
-            HlsState.note = " Resumed after " + (startVideo + startAudio) + " of " + totalSegs + " parts."
+            job.note = " Resumed after " + (startVideo + startAudio) + " of " + totalSegs + " parts."
         }
-        HlsState.beat()
+        job.beat()
 
         val pool = Executors.newFixedThreadPool(THREADS)
         try {
@@ -311,7 +284,7 @@ object Hls {
                 }
             }
             if (audio != null) {
-                HlsState.done = video.segs.size + startAudio
+                job.done = video.segs.size + startAudio
                 downloadTrack(
                     pool, session, audio, audioPart, onProgress,
                     startAudio, state?.audioBytes ?: 0L
@@ -326,7 +299,7 @@ object Hls {
         } catch (e: Throwable) {
             // Keep the partial files for a later "Resume" unless the person cancelled or the stream
             // can never be saved (live, protected).
-            val hopeless = HlsState.cancel || (e is Unsupported && !e.canRetryElsewhere)
+            val hopeless = job.cancel || (e is Unsupported && !e.canRetryElsewhere)
             if (state == null || hopeless) {
                 videoPart.delete()
                 audioPart.delete()
@@ -337,32 +310,34 @@ object Hls {
             pool.shutdownNow()
         }
 
-        HlsState.phase = "Finishing"
-        HlsState.beat()
+        job.phase = "Finishing"
+        job.beat()
         val joined = File(dir, firstName)
         videoPart.renameTo(joined)
 
         if (audio != null) {
-            val mp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
+            // Merge into a temporary file first: "joined" may already carry the final name.
+            val mp4 = File(dir, "$firstName.muxed.part")
             if (mux(listOf(joined, audioPart), mp4, requireAudioFromLast = true, expectedSec = video.duration) &&
                 looksComplete(mp4, joined)
             ) {
                 joined.delete()
                 audioPart.delete()
-                return mp4
+                val finalMp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
+                return if (mp4.renameTo(finalMp4)) finalMp4 else mp4
             }
             mp4.delete()
             // Could not merge (often an audio codec Android's mp4 writer does not support): keep both.
             val keepAudio = File(dir, Downloads.uniqueName(dir, "$safeBase (audio).ts"))
             audioPart.renameTo(keepAudio)
-            HlsState.note = " The sound is in a separate file (" + keepAudio.name +
+            job.note = " The sound is in a separate file (" + keepAudio.name +
                 ") because it could not be merged. 1DM+ can usually merge these."
             return joined
         }
         var srcAudio = false
         if (!fmp4) {
-            HlsState.phase = "Converting to mp4"
-            HlsState.beat()
+            job.phase = "Converting to mp4"
+            job.beat()
             srcAudio = tsHasAudio(joined)
             val mp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
             // Only accept the mp4 if it kept the sound the .ts really contains.
@@ -374,11 +349,11 @@ object Hls {
                 return mp4
             }
             mp4.delete()
-            HlsState.note = " Kept as .ts: converting to mp4 did not finish correctly on this phone, " +
+            job.note = " Kept as .ts: converting to mp4 did not finish correctly on this phone, " +
                 "so the original download was not touched."
 
         }
-        if (!srcAudio && !hasAudio(joined)) noAudioNote()
+        if (!srcAudio && !hasAudio(joined)) noAudioNote(job)
         return joined
     }
 
@@ -495,8 +470,8 @@ object Hls {
     /** The mp4 must be a believable size next to what it was made from, or the original is kept. */
     internal fun looksComplete(mp4: File, source: File): Boolean = mp4.length() >= source.length() * 6 / 10
 
-    internal fun noAudioNote() {
-        HlsState.note = " No sound was found in this stream. The sound may be in a separate playlist " +
+    internal fun noAudioNote(job: Job) {
+        job.note = " No sound was found in this stream. The sound may be in a separate playlist " +
             "that was not detected: reload the page, and pick the stream shown with a quality tag, " +
             "or long-press it to send it to 1DM+."
     }
@@ -529,6 +504,7 @@ object Hls {
         startBytes: Long = 0L,
         checkpoint: ((Int, Long) -> Unit)? = null
     ) {
+        val job = session.job
         val resuming = startSeg > 0
         if (resuming) {
             java.io.RandomAccessFile(dest, "rw").use { it.setLength(startBytes) }
@@ -537,25 +513,47 @@ object Hls {
             if (!resuming && media.initUrl != null) {
                 val b = fetchRange(media.initUrl, media.initRange, session.ua, session.referer)
                 out.write(b)
-                HlsState.bytes += b.size
+                job.bytes += b.size
             }
             val fmp4 = media.initUrl != null || media.raw
             val window = ArrayDeque<Future<ByteArray>>()
             var written = startSeg
+            var drainedBytes = 0L
+            var drainedCount = 0
+
+            /** Stops at once when asked. A pause first saves exactly how far the file got. */
+            fun checkStop() {
+                if (job.cancel) throw Unsupported("Cancelled.", false)
+                if (job.pause) {
+                    out.flush()
+                    checkpoint?.invoke(written, dest.length())
+                    throw Paused()
+                }
+            }
+
+            fun windowLimit(): Int {
+                if (drainedCount < 3) return 8
+                val avg = maxOf(drainedBytes / drainedCount, 256L * 1024)
+                return (BUFFER_BUDGET / avg).toInt().coerceIn(MIN_WINDOW, MAX_WINDOW)
+            }
+
             fun drain() {
                 val f = window.removeFirst()
                 val bytes = try {
-                    f.get()
-                } catch (e: ExecutionException) {
-                    throw (e.cause ?: e)
+                    awaitSegment(f) { checkStop() }
+                } catch (e: Paused) {
+                    checkStop()
+                    throw e
                 }
                 out.write(bytes)
                 written++
-                HlsState.bytes += bytes.size
-                HlsState.done = HlsState.done + 1
-                HlsState.phase = "Downloading (" + (HlsState.bytes / (1024 * 1024)) + " MB)"
-                HlsState.beat()
-                onProgress(HlsState.done, HlsState.total)
+                drainedBytes += bytes.size
+                drainedCount++
+                job.bytes += bytes.size
+                job.done = job.done + 1
+                job.phase = "Downloading (" + (job.bytes / (1024 * 1024)) + " MB)"
+                job.beat()
+                onProgress(job.done, job.total)
                 if (checkpoint != null && written % CHECKPOINT_EVERY == 0) {
                     out.flush()
                     checkpoint(written, dest.length())
@@ -563,12 +561,12 @@ object Hls {
             }
             for ((i, seg) in media.segs.withIndex()) {
                 if (i < startSeg) continue
-                if (HlsState.cancel) throw Unsupported("Cancelled.", false)
+                checkStop()
                 window.addLast(pool.submit(Callable { fetchSegment(session, seg, fmp4) }))
-                if (window.size >= WINDOW) drain()
+                if (window.size >= windowLimit()) drain()
             }
             while (window.isNotEmpty()) {
-                if (HlsState.cancel) throw Unsupported("Cancelled.", false)
+                checkStop()
                 drain()
             }
             out.flush()
@@ -576,12 +574,25 @@ object Hls {
         }
     }
 
+    /** Waits for one segment, looking up every so often so a pause or cancel is not held up by a slow server. */
+    private fun awaitSegment(f: Future<ByteArray>, check: () -> Unit): ByteArray {
+        while (true) {
+            try {
+                return f.get(300, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (e: java.util.concurrent.TimeoutException) {
+                check()
+            } catch (e: ExecutionException) {
+                throw (e.cause ?: e)
+            }
+        }
+    }
+
     private fun fetchSegment(session: Session, seg: Seg, fmp4: Boolean): ByteArray {
-        var data = fetchWithRetry(seg.url, seg.range, session.ua, session.referer)
+        var data = fetchWithRetry(seg.url, seg.range, session)
         val key = seg.key
         if (key != null) {
             val keyBytes = session.keys.getOrPut(key.uri) {
-                fetchWithRetry(key.uri, null, session.ua, session.referer)
+                fetchWithRetry(key.uri, null, session)
             }
             if (keyBytes.size != 16) throw Unsupported("This stream uses an unsupported kind of protection.", false)
             val iv = key.iv ?: ByteArray(16).also {
@@ -660,7 +671,7 @@ object Hls {
                 val audioCodec = codecs?.let { c ->
                     listOf("mp4a", "ac-3", "ec-3", "opus", "mp3", "flac").any { c.contains(it) }
                 }
-                variants.add(Variant(url, bw, height, a["AUDIO"], audioCodec))
+                variants.add(Variant(url, bw, height, a["AUDIO"], audioCodec, codecs))
                 children.add(url)
             } else if (l.startsWith("#EXT-X-MEDIA:")) {
                 val a = attrs(l)
@@ -758,88 +769,22 @@ object Hls {
 
     // ---------------------------------------------------------------- network
 
-    private const val PROFILES = 6
-    private const val FALLBACK_UA =
-        "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) " +
-            "Chrome/124.0.0.0 Mobile Safari/537.36"
-
-    /** Which header combination last worked for a host, so later requests start with it. */
-    private val goodProfile = ConcurrentHashMap<String, Int>()
-
-    /**
-     * Some CDNs answer 403 to one header combination (a Referer or Origin they do not expect,
-     * cookies, a WebView user agent) and 200 to another. On 401/403 this tries the other
-     * combinations and remembers the one that works.
-     */
     internal fun open(startUrl: String, ua: String?, referer: String?, range: String?): HttpURLConnection {
-        val host = try {
-            URL(startUrl).host ?: ""
-        } catch (e: Exception) {
-            ""
-        }
-        val first = goodProfile[host] ?: 0
-        var denied: HttpException? = null
-        for (k in 0 until PROFILES) {
-            val profile = (first + k) % PROFILES
-            try {
-                val c = openWith(startUrl, ua, referer, range, profile)
-                goodProfile[host] = profile
-                return c
-            } catch (e: HttpException) {
-                if (e.code != 401 && e.code != 403) throw e
-                denied = e
-            }
-        }
-        throw denied ?: HttpException(403)
-    }
-
-    private fun openWith(
-        startUrl: String,
-        ua: String?,
-        referer: String?,
-        range: String?,
-        profile: Int
-    ): HttpURLConnection {
-        val pageOrigin = originOf(referer)
-        val ownOrigin = originOf(startUrl)
-        var ref: String? = referer
-        var origin: String? = pageOrigin
-        var cookies = true
-        var agent: String = ua ?: "Mozilla/5.0"
-        when (profile) {
-            1 -> origin = null
-            2 -> {
-                ref = null
-                origin = null
-            }
-            3 -> ref = pageOrigin?.let { "$it/" }
-            4 -> {
-                ref = null
-                origin = null
-                cookies = false
-                agent = FALLBACK_UA
-            }
-            5 -> {
-                ref = ownOrigin?.let { "$it/" }
-                origin = ownOrigin
-            }
-        }
         var current = startUrl
         var redirects = 0
+        val origin = originOf(referer)
         while (true) {
             val c = URL(current).openConnection() as HttpURLConnection
             c.instanceFollowRedirects = false
             c.connectTimeout = 20000
             c.readTimeout = 30000
-            c.setRequestProperty("User-Agent", agent)
+            c.setRequestProperty("User-Agent", ua ?: "Mozilla/5.0")
             c.setRequestProperty("Accept", "*/*")
             c.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
-            if (!ref.isNullOrBlank()) c.setRequestProperty("Referer", ref)
+            if (!referer.isNullOrBlank()) c.setRequestProperty("Referer", referer)
             if (origin != null) c.setRequestProperty("Origin", origin)
             if (range != null) c.setRequestProperty("Range", range)
-            if (cookies) {
-                CookieManager.getInstance().getCookie(current)?.let { c.setRequestProperty("Cookie", it) }
-            }
+            CookieManager.getInstance().getCookie(current)?.let { c.setRequestProperty("Cookie", it) }
             val code = c.responseCode
             if (code in 300..399 && redirects < 8) {
                 val loc = c.getHeaderField("Location")
@@ -850,9 +795,8 @@ object Hls {
                 continue
             }
             if (code !in 200..299) {
-                val retryAfter = c.getHeaderField("Retry-After")?.trim()?.toLongOrNull()?.let { it * 1000L } ?: 0L
                 c.disconnect()
-                throw HttpException(code, retryAfter)
+                throw HttpException(code)
             }
             return c
         }
@@ -900,36 +844,17 @@ object Hls {
         }
     }
 
-    /** When the server says "slow down" (429/503), every download thread waits until this time. */
-    @Volatile
-    private var pauseUntil = 0L
-
-    private fun waitIfPaused() {
-        while (true) {
-            val d = pauseUntil - System.currentTimeMillis()
-            if (d <= 0L) return
-            if (HlsState.cancel) throw Unsupported("Cancelled.", false)
-            Thread.sleep(minOf(d, 500L))
-        }
-    }
-
-    private fun fetchWithRetry(url: String, range: LongArray?, ua: String?, referer: String?): ByteArray {
+    private fun fetchWithRetry(url: String, range: LongArray?, session: Session): ByteArray {
+        val job = session.job
         var lastError: IOException? = null
-        for (attempt in 1..8) {
-            if (HlsState.cancel) throw Unsupported("Cancelled.", false)
-            waitIfPaused()
+        for (attempt in 1..4) {
+            if (job.cancel) throw Unsupported("Cancelled.", false)
+            if (job.pause) throw Paused()
             try {
-                return fetchRange(url, range, ua, referer)
+                return fetchRange(url, range, session.ua, session.referer)
             } catch (e: HttpException) {
-                if (e.code == 429 || e.code == 503) {
-                    // Rate limited: pause all threads, longer each time (or as long as the server asks).
-                    val wait = maxOf(e.retryAfterMs, minOf(30000L, 2000L shl (attempt - 1).coerceAtMost(4)))
-                    pauseUntil = maxOf(pauseUntil, System.currentTimeMillis() + wait)
-                    lastError = e
-                    continue
-                }
-                // Other 4xx answers will not change by asking again (except a timeout).
-                if (e.code in 400..499 && e.code != 408) throw e
+                // 4xx answers will not change by asking again (except "slow down" ones).
+                if (e.code in 400..499 && e.code != 408 && e.code != 429) throw e
                 lastError = e
             } catch (e: IOException) {
                 lastError = e

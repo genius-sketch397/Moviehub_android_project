@@ -12,6 +12,8 @@ import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.ProgressBar
 import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
@@ -29,13 +31,14 @@ class DownloadsActivity : AppCompatActivity() {
     private lateinit var empty: TextView
     private val files = ArrayList<File>()
     private val handler = Handler(Looper.getMainLooper())
-    private var wasActive = false
+    private var seenVersion = -1
+    private val rows = HashMap<String, View>()
     private val selected = LinkedHashSet<String>()
     private val selecting get() = selected.isNotEmpty()
 
     private val ticker = object : Runnable {
         override fun run() {
-            updateActiveBar()
+            updateJobs()
             handler.postDelayed(this, 1000L)
         }
     }
@@ -198,6 +201,8 @@ class DownloadsActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        DownloadCenter.restore(this)
+        seenVersion = DownloadCenter.version
         refresh()
         handler.post(ticker)
     }
@@ -207,113 +212,173 @@ class DownloadsActivity : AppCompatActivity() {
         handler.removeCallbacks(ticker)
     }
 
-    private fun updateActiveBar() {
-        val bar = findViewById<View>(R.id.activeBar)
-        val title = findViewById<TextView>(R.id.activeTitle)
-        val progress = findViewById<ProgressBar>(R.id.activeProgress)
-        val info = findViewById<TextView>(R.id.activeInfo)
-        val button = findViewById<Button>(R.id.activeButton)
-        val clear = findViewById<Button>(R.id.activeClear)
-        val waiting = Downloads.waitingLabels()
-        val queueNote = if (waiting.isEmpty()) "" else
-            "\n" + getString(R.string.dl_queue_waiting, waiting.joinToString(", "))
-        clear.text = getString(R.string.dl_clear_queue)
-        clear.visibility = if (waiting.isEmpty()) View.GONE else View.VISIBLE
-        clear.setOnClickListener {
-            Downloads.clearQueue()
-            updateActiveBar()
+    // ---------------------------------------------------------------- downloads in progress
+
+    /** Keeps one row per download: running, waiting, paused, failed, and just-finished ones. */
+    private fun updateJobs() {
+        if (DownloadCenter.version != seenVersion) {
+            seenVersion = DownloadCenter.version
+            refresh()
         }
-        val file = if (HlsState.active) null else Downloads.progress(this)
-        if (HlsState.active) {
-            wasActive = true
-            bar.visibility = View.VISIBLE
-            title.text = getString(R.string.hls_active_title, HlsState.name)
-            val total = HlsState.total
-            progress.visibility = View.VISIBLE
-            progress.isIndeterminate = total == 0
-            progress.max = if (total > 0) total else 1
-            progress.progress = HlsState.done
-            info.text = (if (total > 0) {
-                HlsState.phase + ": " + HlsState.done + " / " + total + "  (" + (HlsState.done * 100 / total) + "%)"
-            } else {
-                HlsState.phase
-            }) + queueNote
-            button.text = getString(R.string.cancel)
-            button.setOnClickListener { HlsState.cancel = true }
-        } else if (file != null) {
-            wasActive = true
-            bar.visibility = View.VISIBLE
-            title.text = getString(R.string.dl_active_title, file.name)
-            progress.visibility = View.VISIBLE
-            if (file.total > 0) {
-                progress.isIndeterminate = false
-                progress.max = 1000
-                progress.progress = (file.done * 1000 / file.total).toInt().coerceIn(0, 1000)
-                info.text = (file.done * 100 / file.total).toString() + "%  -  " +
-                    Formatter.formatShortFileSize(this, file.done) + " / " +
-                    Formatter.formatShortFileSize(this, file.total) + queueNote
-            } else {
-                progress.isIndeterminate = true
-                info.text = (if (file.waitingNetwork) getString(R.string.dl_waiting_network)
-                else Formatter.formatShortFileSize(this, file.done)) + queueNote
+        val box = findViewById<LinearLayout>(R.id.jobsBox)
+        val scroll = findViewById<ScrollView>(R.id.jobsScroll)
+        val jobs = DownloadCenter.visible()
+        val ids = jobs.map { it.id }.toSet()
+
+        val gone = rows.keys.filter { it !in ids }
+        for (id in gone) {
+            rows.remove(id)?.let { box.removeView(it) }
+        }
+        for ((index, job) in jobs.withIndex()) {
+            var row = rows[job.id]
+            if (row == null) {
+                row = layoutInflater.inflate(R.layout.item_job, box, false)
+                rows[job.id] = row
+                box.addView(row, minOf(index, box.childCount))
             }
-            button.text = getString(R.string.cancel)
-            button.setOnClickListener {
-                Downloads.cancelCurrent(this)
-                updateActiveBar()
-                refresh()
-            }
-        } else {
-            if (wasActive) {
-                wasActive = false
-                refresh()
-            }
-            val msg = HlsState.lastMessage
-            val unfinished = HlsResume.list(this).firstOrNull()
-            if (unfinished != null) {
-                bar.visibility = View.VISIBLE
-                title.text = getString(R.string.hls_unfinished_title, unfinished.name)
-                progress.visibility = View.VISIBLE
-                progress.isIndeterminate = false
-                progress.max = maxOf(unfinished.total, 1)
-                progress.progress = unfinished.done
-                val line = getString(R.string.hls_unfinished_info, unfinished.done, unfinished.total)
-                info.text = (if (msg.isEmpty()) line else msg + "\n" + line) + queueNote
-                button.text = getString(R.string.resume)
-                button.setOnClickListener {
-                    HlsState.lastMessage = ""
-                    HlsService.resume(this, unfinished)
-                    updateActiveBar()
-                }
-                clear.text = getString(R.string.discard)
-                clear.visibility = View.VISIBLE
-                clear.setOnClickListener {
-                    HlsResume.discard(this, unfinished)
-                    HlsState.lastMessage = ""
-                    updateActiveBar()
-                }
-            } else if (msg.isEmpty()) {
-                bar.visibility = View.GONE
-            } else {
-                bar.visibility = View.VISIBLE
-                title.text = getString(R.string.hls_last_title)
-                progress.visibility = View.GONE
-                info.text = msg
-                button.text = getString(R.string.dismiss)
-                button.setOnClickListener {
-                    HlsState.lastMessage = ""
-                    updateActiveBar()
-                }
+            bindRow(row, job)
+        }
+        scroll.visibility = if (jobs.isEmpty()) View.GONE else View.VISIBLE
+
+        // Keep the list of finished downloads visible: the rows may use at most 40% of the screen.
+        box.post {
+            val max = (resources.displayMetrics.heightPixels * 0.4).toInt()
+            val lp = scroll.layoutParams
+            val want = if (box.height > max) max else ViewGroup.LayoutParams.WRAP_CONTENT
+            if (lp.height != want) {
+                lp.height = want
+                scroll.layoutParams = lp
             }
         }
     }
 
+    private fun bindRow(row: View, job: Job) {
+        val title = row.findViewById<TextView>(R.id.jobTitle)
+        val progress = row.findViewById<ProgressBar>(R.id.jobProgress)
+        val info = row.findViewById<TextView>(R.id.jobInfo)
+        val primary = row.findViewById<Button>(R.id.jobPrimary)
+        val secondary = row.findViewById<Button>(R.id.jobSecondary)
+        title.text = job.name
+        job.sample()
+
+        val percent = job.percent()
+        val known = percent >= 0
+        val sizeText = if (job.sizeBytes > 0) {
+            Formatter.formatShortFileSize(this, job.bytes) + " / " + Formatter.formatShortFileSize(this, job.sizeBytes)
+        } else if (job.bytes > 0) {
+            Formatter.formatShortFileSize(this, job.bytes)
+        } else {
+            ""
+        }
+        val partsText = if (job.isStream && job.total > 0) getString(R.string.job_parts, job.done, job.total) else ""
+
+        when (job.status) {
+            JobStatus.RUNNING -> {
+                progress.visibility = View.VISIBLE
+                progress.isIndeterminate = !known
+                if (known) {
+                    progress.max = 100
+                    progress.progress = percent
+                }
+                val parts = ArrayList<String>()
+                val stage = job.phase
+                if (stage.isNotEmpty() && !stage.startsWith("Downloading")) parts.add(stage)
+                if (known) parts.add("$percent%")
+                if (partsText.isNotEmpty()) parts.add(partsText)
+                if (sizeText.isNotEmpty() && !job.isStream) parts.add(sizeText)
+                if (job.speed > 0) parts.add(Formatter.formatShortFileSize(this, job.speed) + "/s")
+                if (job.speed > 0 && job.sizeBytes > job.bytes) {
+                    parts.add(getString(R.string.job_left, eta((job.sizeBytes - job.bytes) / job.speed)))
+                }
+                if (job.connections > 1) parts.add(getString(R.string.job_connections, job.connections))
+                if (parts.isEmpty()) parts.add(getString(R.string.hls_starting))
+                info.text = parts.joinToString("  \u2022  ")
+                primary.visibility = if (job.canPause) View.VISIBLE else View.GONE
+                primary.text = getString(R.string.pause)
+                primary.setOnClickListener { DownloadCenter.pause(job) }
+                secondary.visibility = View.VISIBLE
+                secondary.text = getString(R.string.cancel)
+                secondary.setOnClickListener { DownloadCenter.cancel(job); updateJobs() }
+            }
+            JobStatus.QUEUED -> {
+                progress.visibility = if (known) View.VISIBLE else View.GONE
+                progress.isIndeterminate = false
+                if (known) {
+                    progress.max = 100
+                    progress.progress = percent
+                }
+                info.text = getString(R.string.job_waiting)
+                primary.visibility = View.VISIBLE
+                primary.text = getString(R.string.pause)
+                primary.setOnClickListener { DownloadCenter.pause(job); updateJobs() }
+                secondary.visibility = View.VISIBLE
+                secondary.text = getString(R.string.cancel)
+                secondary.setOnClickListener { DownloadCenter.cancel(job); updateJobs() }
+            }
+            JobStatus.PAUSED -> {
+                progress.visibility = if (known) View.VISIBLE else View.GONE
+                progress.isIndeterminate = false
+                if (known) {
+                    progress.max = 100
+                    progress.progress = percent
+                }
+                val parts = ArrayList<String>()
+                parts.add(getString(R.string.job_paused))
+                if (known) parts.add("$percent%")
+                if (partsText.isNotEmpty()) parts.add(partsText)
+                if (sizeText.isNotEmpty() && !job.isStream) parts.add(sizeText)
+                info.text = parts.joinToString("  \u2022  ")
+                primary.visibility = View.VISIBLE
+                primary.text = getString(R.string.resume)
+                primary.setOnClickListener { DownloadCenter.resume(this, job); updateJobs() }
+                secondary.visibility = View.VISIBLE
+                secondary.text = getString(R.string.discard)
+                secondary.setOnClickListener { DownloadCenter.cancel(job); updateJobs() }
+            }
+            JobStatus.FAILED -> {
+                progress.visibility = View.GONE
+                info.text = job.message
+                val canResume = try { job.hasSavedState() } catch (e: Exception) { false }
+                if (canResume) {
+                    primary.visibility = View.VISIBLE
+                    primary.text = getString(R.string.resume)
+                    primary.setOnClickListener { DownloadCenter.resume(this, job); updateJobs() }
+                    secondary.visibility = View.VISIBLE
+                    secondary.text = getString(R.string.discard)
+                    secondary.setOnClickListener { DownloadCenter.cancel(job); updateJobs() }
+                } else {
+                    primary.visibility = View.VISIBLE
+                    primary.text = getString(R.string.dismiss)
+                    primary.setOnClickListener { DownloadCenter.dismiss(job); updateJobs() }
+                    secondary.visibility = View.GONE
+                }
+            }
+            JobStatus.DONE -> {
+                progress.visibility = View.GONE
+                info.text = job.message
+                primary.visibility = View.VISIBLE
+                primary.text = getString(R.string.dismiss)
+                primary.setOnClickListener { DownloadCenter.dismiss(job); updateJobs() }
+                secondary.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun eta(seconds: Long): String {
+        val t = seconds.coerceAtLeast(0)
+        val h = t / 3600
+        val m = (t % 3600) / 60
+        val s = t % 60
+        return if (h > 0) String.format("%d:%02d:%02d", h, m, s) else String.format("%d:%02d", m, s)
+    }
+
     private fun refresh() {
         files.clear()
+        val hiddenNow = DownloadCenter.hiddenNames()
         val found = Downloads.dir(this).listFiles()
             ?.filter {
                 it.isFile && !it.name.endsWith(".tmp") && !it.name.endsWith(".part") &&
-                    it.name != Downloads.activeFileName
+                    it.name !in hiddenNow
             }
             ?.sortedByDescending { it.lastModified() }
             ?: emptyList()

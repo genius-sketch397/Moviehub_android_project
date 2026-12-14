@@ -96,7 +96,7 @@ object HlsResume {
 
     /** Downloads that can still be continued, newest first. Records whose files are gone are cleaned up. */
     @Synchronized
-    fun list(ctx: Context): List<State> {
+    fun list(ctx: Context, skip: Set<String> = emptySet()): List<State> {
         val dir = Downloads.dir(ctx)
         val out = ArrayList<State>()
         val files = folder(ctx).listFiles() ?: return out
@@ -105,6 +105,7 @@ object HlsResume {
                 if (f.name.endsWith(".tmp")) f.delete()
                 continue
             }
+            if (f.name.removeSuffix(".json") in skip) continue
             val s = read(f)
             val stale = s == null ||
                 s.firstName.isEmpty() ||
@@ -137,5 +138,6 @@ object HlsResume {
         val dir = Downloads.dir(ctx)
         File(dir, s.firstName + ".part").delete()
         File(dir, s.firstName + ".audio.part").delete()
+        File(dir, s.firstName + ".muxed.part").delete()
     }
 }

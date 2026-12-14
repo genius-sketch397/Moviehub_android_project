@@ -1,9 +1,7 @@
 package com.skullcane.app
 
-import android.app.DownloadManager
 import android.content.ContentValues
 import android.content.Context
-import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
@@ -11,263 +9,30 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.util.Base64
 import android.webkit.MimeTypeMap
-import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
 import android.webkit.WebView
 import android.widget.Toast
 import org.json.JSONObject
 import java.io.File
-import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
-import java.util.concurrent.Callable
 
 object Downloads {
     private const val FOLDER = "Skullcane"
-
-    private class Pending(
-        val url: String,
-        val userAgent: String?,
-        val mime: String?,
-        val referer: String?,
-        val name: String,
-        @Volatile var cancelled: Boolean = false
-    )
-
-    private val pending = ConcurrentHashMap<Long, Pending>()
-
-    // Up to three jobs run at once. Stream jobs stay single-threaded at the job level
-    // because HlsState is shared; ordinary file downloads can use all three slots.
-    private class Job(val label: String, val isStream: Boolean, val begin: () -> Unit)
-
-    private val lock = Any()
-    private val waiting = mutableListOf<Job>()
-    private var activeJobs = 0
-    private var activeStream = false
-    private const val MAX_ACTIVE_JOBS = 3
-
-    /** Name of the file the Download Manager is writing right now (hidden from the list). */
-    @Volatile var activeFileName: String? = null
-    @Volatile private var activeDmId = -1L
-    @Volatile private var httpMode = false
-    @Volatile private var httpDone = 0L
-    @Volatile private var httpTotal = 0L
-    private val httpPending = ConcurrentHashMap<String, Pending>()
-
-    class Progress(val name: String, val done: Long, val total: Long, val waitingNetwork: Boolean)
-
-    /** Queue a job; up to three jobs may run concurrently. */
-    fun submit(ctx: Context, label: String, isStream: Boolean = false, begin: () -> Unit) {
-        synchronized(lock) { waiting.add(Job(label, isStream, begin)) }
-        pumpQueue()
-        val queued = synchronized(lock) { waiting.any { it.label == label } }
-        if (queued) {
-            val ahead = synchronized(lock) { waiting.indexOfFirst { it.label == label } + 1 }
-            toast(ctx, ctx.getString(R.string.dl_queued, label, ahead))
-        }
-    }
-
-    private fun pumpQueue() {
-        while (true) {
-            val next = synchronized(lock) {
-                if (activeJobs >= MAX_ACTIVE_JOBS) return
-                val index = waiting.indexOfFirst { !it.isStream || !activeStream }
-                if (index < 0) return
-                val job = waiting.removeAt(index)
-                activeJobs++
-                if (job.isStream) activeStream = true
-                job
-            }
-            run(next)
-        }
-    }
-
-    private fun run(job: Job) {
-        try {
-            job.begin()
-        } catch (e: Exception) {
-            jobFinished(job.isStream)
-        }
-    }
-
-    /** Must be called exactly once when the running job ends. */
-    fun jobFinished(isStream: Boolean = false) {
-        synchronized(lock) {
-            if (activeJobs > 0) activeJobs--
-            if (isStream) activeStream = false
-        }
-        if (activeJobs == 0) {
-            activeFileName = null
-            activeDmId = -1L
-            httpMode = false
-        }
-        pumpQueue()
-    }
-
-    fun waitingLabels(): List<String> = synchronized(lock) { waiting.map { it.label } }
-
-    fun clearQueue() {
-        synchronized(lock) { waiting.clear() }
-    }
-
-    /** Progress of the file download that is running now (null when it is a stream or nothing runs). */
-    fun progress(ctx: Context): Progress? {
-        val name = activeFileName ?: return null
-        if (httpMode) return Progress(name, httpDone, httpTotal, false)
-        val id = activeDmId
-        if (id < 0) return null
-        val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        dm.query(DownloadManager.Query().setFilterById(id))?.use { c ->
-            if (c.moveToFirst()) {
-                val done = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
-                val total = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
-                val status = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-                val waitingNet = status == DownloadManager.STATUS_PENDING || status == DownloadManager.STATUS_PAUSED
-                return Progress(name, done, total, waitingNet && done == 0L)
-            }
-        }
-        return Progress(name, 0L, -1L, true)
-    }
-
-    /** Stops the running file download (streams are cancelled through HlsState). */
-    fun cancelCurrent(ctx: Context) {
-        if (HlsState.active) {
-            HlsState.cancel = true
-            return
-        }
-        if (httpMode) {
-            activeFileName?.let { httpPending[it]?.cancelled = true }
-            return
-        }
-        val id = activeDmId
-        if (id >= 0) {
-            pending.remove(id)
-            val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            dm.remove(id)
-            activeFileName?.let { File(dir(ctx), it).delete() }
-            jobFinished()
-        }
-    }
 
     /** Set by the in-app browser while it is on screen, so a failure can offer "open in browser". */
     @Volatile
     var failureListener: ((String, String?, String, String?) -> Unit)? = null
 
-    private fun toast(ctx: Context, msg: String) {
+    /** Tells the browser (if it is on screen) that a file download failed, otherwise shows a toast. */
+    fun reportFailure(ctx: Context, msg: String, referer: String?, url: String, ua: String?, job: Job? = null) {
         Handler(Looper.getMainLooper()).post {
-            Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun describe(reason: Int): String = when {
-        reason in 100..599 -> "HTTP $reason"
-        reason == 1001 -> "file error"
-        reason == 1002 -> "unhandled response"
-        reason == 1004 -> "bad data from server"
-        reason == 1005 -> "too many redirects"
-        reason == 1006 -> "not enough space"
-        reason == 1008 -> "cannot resume"
-        else -> "error $reason"
-    }
-
-    /** Called when Android's Download Manager finishes. If it failed, try once inside the app. */
-    fun onDownloadComplete(ctx: Context, id: Long) {
-        val p = pending.remove(id) ?: return
-        val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        var status = -1
-        var reason = 0
-        dm.query(DownloadManager.Query().setFilterById(id))?.use { c ->
-            if (c.moveToFirst()) {
-                status = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-                reason = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))
-            }
-        }
-        if (status == DownloadManager.STATUS_SUCCESSFUL) {
-            toast(ctx, "Download finished: " + p.name)
-            jobFinished(false)
-            return
-        }
-        toast(ctx, "Download Manager failed (" + describe(reason) + "). Trying again inside the app...")
-        dm.remove(id)
-        File(dir(ctx), p.name).delete()
-        httpMode = true
-        httpDone = 0L
-        httpTotal = 0L
-        activeDmId = -1L
-        Thread {
-            try {
-                httpDownload(ctx, p)
-            } finally {
-                jobFinished(false)
-            }
-        }.start()
-    }
-
-    /** Second attempt: the app downloads the file itself with the page's cookies and referer. */
-    private fun httpDownload(ctx: Context, p: Pending) {
-        var part: File? = null
-        var conn: HttpURLConnection? = null
-        try {
-            var currentUrl = p.url
-            var redirects = 0
-            while (true) {
-                val c = URL(currentUrl).openConnection() as HttpURLConnection
-                conn = c
-                c.instanceFollowRedirects = false
-                c.connectTimeout = 20000
-                c.readTimeout = 30000
-                c.setRequestProperty("User-Agent", p.userAgent ?: "Mozilla/5.0")
-                c.setRequestProperty("Accept", "*/*")
-                c.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
-                if (!p.referer.isNullOrBlank()) c.setRequestProperty("Referer", p.referer)
-                CookieManager.getInstance().getCookie(currentUrl)?.let { c.setRequestProperty("Cookie", it) }
-                val code = c.responseCode
-                if (code in 300..399 && redirects < 8) {
-                    val loc = c.getHeaderField("Location")
-                    c.disconnect()
-                    if (loc.isNullOrBlank()) throw IOException("redirect without a location")
-                    currentUrl = URL(URL(currentUrl), loc).toString()
-                    redirects++
-                    continue
-                }
-                if (code !in 200..299) throw IOException("HTTP $code")
-                val dir = dir(ctx)
-                val finalName = uniqueName(dir, p.name)
-                val tmp = File(dir, "$finalName.part")
-                part = tmp
-                httpTotal = c.contentLengthLong
-                val buf = ByteArray(65536)
-                c.inputStream.use { input ->
-                    tmp.outputStream().use { out ->
-                        while (true) {
-                            if (p.cancelled) throw IOException("cancelled")
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            out.write(buf, 0, n)
-                            httpDone += n
-                        }
-                    }
-                }
-                tmp.renameTo(File(dir, finalName))
-                toast(ctx, "Download finished: $finalName")
-                return
-            }
-        } catch (e: Exception) {
-            part?.delete()
-            if (p.cancelled) return
-            val msg = "The site refused the download (" + (e.message ?: "unknown error") + ")."
             val listener = failureListener
-            if (listener != null) {
-                Handler(Looper.getMainLooper()).post { listener(msg, p.referer, p.url, p.userAgent) }
+            if (listener != null && job?.failedUrl != null) {
+                listener(msg, referer, url, ua)
             } else {
-                toast(ctx, msg)
+                Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
             }
-        } finally {
-            conn?.disconnect()
         }
     }
 
@@ -314,7 +79,10 @@ object Downloads {
         return if (cleaned.isEmpty()) "video.mp4" else cleaned
     }
 
-    /** Normal http/https download handled by Android's DownloadManager (shows a notification). */
+    /**
+     * Adds a normal http/https download to the list. Up to three downloads run at the same time; each file
+     * is fetched over several connections at once and can be paused and resumed under Downloads.
+     */
     fun enqueue(
         ctx: Context,
         url: String,
@@ -328,167 +96,12 @@ object Downloads {
             val guessed = sanitize(URLUtil.guessFileName(url, contentDisposition, mime))
             val base = if (customName.isNullOrBlank()) guessed else withExtension(sanitize(customName), guessed)
             val app = ctx.applicationContext
-            submit(app, base) { startDm(app, url, userAgent, mime, referer, base) }
+            DownloadCenter.submit(app, FileDownloader.create(app, url, referer, userAgent, base))
         } catch (e: Exception) {
             Toast.makeText(ctx, "Download failed: " + (e.message ?: "unknown error"), Toast.LENGTH_LONG).show()
         }
     }
 
-    private fun startDm(ctx: Context, url: String, userAgent: String?, mime: String?, referer: String?, base: String) {
-        val name = uniqueName(dir(ctx), base)
-        val p = Pending(url, userAgent, mime, referer, name)
-        activeFileName = name
-        activeDmId = -1L
-        httpMode = true
-        httpDone = 0L
-        httpTotal = 0L
-        httpPending[name] = p
-        toast(ctx, "Downloading $name using up to 4 connections")
-        Thread {
-            try {
-                threadedHttpDownload(ctx, p)
-            } finally {
-                httpPending.remove(name)
-                jobFinished(false)
-            }
-        }.start()
-    }
-
-    private fun openFollowingRedirect(startUrl: String, p: Pending, range: String? = null): HttpURLConnection {
-        var current = startUrl
-        var redirects = 0
-        while (true) {
-            val c = URL(current).openConnection() as HttpURLConnection
-            c.instanceFollowRedirects = false
-            c.connectTimeout = 20000
-            c.readTimeout = 60000
-            c.setRequestProperty("User-Agent", p.userAgent ?: "Mozilla/5.0")
-            c.setRequestProperty("Accept", "*/*")
-            c.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
-            if (!p.referer.isNullOrBlank()) c.setRequestProperty("Referer", p.referer)
-            CookieManager.getInstance().getCookie(current)?.let { c.setRequestProperty("Cookie", it) }
-            if (range != null) c.setRequestProperty("Range", range)
-            val code = c.responseCode
-            if (code in 300..399 && redirects < 8) {
-                val location = c.getHeaderField("Location")
-                c.disconnect()
-                if (location.isNullOrBlank()) throw IOException("redirect without a location")
-                current = URL(URL(current), location).toString()
-                redirects++
-                continue
-            }
-            return c
-        }
-    }
-
-    /** Uses HTTP byte ranges for parallel chunks when the server supports them. */
-    private fun threadedHttpDownload(ctx: Context, p: Pending) {
-        val dir = dir(ctx)
-        val target = File(dir, p.name)
-        val temp = File(dir, p.name + ".part")
-        val chunks = ArrayList<File>()
-        var probe: HttpURLConnection? = null
-        try {
-            probe = openFollowingRedirect(p.url, p, "bytes=0-0")
-            val code = probe.responseCode
-            if (code !in 200..299) throw IOException("HTTP $code")
-            val rangeHeader = probe.getHeaderField("Content-Range")
-            val totalFromRange = Regex("/(\\d+)$").find(rangeHeader ?: "")?.groupValues?.get(1)?.toLongOrNull()
-            val supportsRanges = code == HttpURLConnection.HTTP_PARTIAL && totalFromRange != null && totalFromRange > 1L
-            if (!supportsRanges) {
-                // A 200 response means Range was ignored and contains the full file.
-                // If a server returned 206 without a usable total, retry without Range.
-                if (code == HttpURLConnection.HTTP_PARTIAL) {
-                    probe.disconnect()
-                    probe = openFollowingRedirect(p.url, p)
-                    if (probe!!.responseCode !in 200..299) throw IOException("HTTP ${probe!!.responseCode}")
-                }
-                val total = probe!!.contentLengthLong
-                httpTotal = total
-                probe!!.inputStream.use { input ->
-                    temp.outputStream().use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            if (p.cancelled) throw IOException("cancelled")
-                            val n = input.read(buffer)
-                            if (n < 0) break
-                            output.write(buffer, 0, n)
-                            httpDone += n
-                        }
-                    }
-                }
-            } else {
-                val total = totalFromRange!!
-                httpTotal = total
-                probe.disconnect()
-                probe = null
-                val workers = minOf(4L, total).toInt()
-                chunks.addAll((0 until workers).map { index -> File(dir, p.name + ".part" + index) })
-                val executor = Executors.newFixedThreadPool(workers)
-                try {
-                    val tasks = (0 until workers).map { index ->
-                        Callable<File> {
-                            val start = total * index / workers
-                            val end = (total * (index + 1) / workers) - 1L
-                            val part = chunks[index]
-                            val c = openFollowingRedirect(p.url, p, "bytes=$start-$end")
-                            try {
-                                if (c.responseCode != HttpURLConnection.HTTP_PARTIAL) {
-                                    throw IOException("Server stopped supporting byte ranges")
-                                }
-                                c.inputStream.use { input ->
-                                    part.outputStream().use { output ->
-                                        val buffer = ByteArray(64 * 1024)
-                                        var received = 0L
-                                        while (true) {
-                                            if (p.cancelled) throw IOException("cancelled")
-                                            val n = input.read(buffer)
-                                            if (n < 0) break
-                                            output.write(buffer, 0, n)
-                                            received += n
-                                            httpDone += n
-                                        }
-                                        if (received != end - start + 1L) {
-                                            throw IOException("Incomplete range received")
-                                        }
-                                    }
-                                }
-                                part
-                            } finally {
-                                c.disconnect()
-                            }
-                        }
-                    }
-                    executor.invokeAll(tasks).forEach { it.get() }
-                } finally {
-                    executor.shutdownNow()
-                }
-                temp.outputStream().use { output ->
-                    chunks.forEach { part -> part.inputStream().use { it.copyTo(output) } }
-                }
-            }
-            if (p.cancelled) throw IOException("cancelled")
-            if (!temp.renameTo(target)) throw IOException("could not finalize downloaded file")
-            toast(ctx, "Download finished: ${p.name}")
-        } catch (e: Exception) {
-            temp.delete()
-            chunks.forEach { it.delete() }
-            if (!p.cancelled) {
-                val msg = "Download failed: " + (e.message ?: "unknown error")
-                val listener = failureListener
-                if (listener != null) {
-                    Handler(Looper.getMainLooper()).post { listener(msg, p.referer, p.url, p.userAgent) }
-                } else {
-                    toast(ctx, msg)
-                }
-            }
-        } finally {
-            probe?.disconnect()
-            chunks.forEach { it.delete() }
-        }
-    }
-
-    /** blob: links cannot be fetched by DownloadManager, so the page reads the blob and hands it over. */
     fun fetchBlob(web: WebView, bridge: DownloadBridge, blobUrl: String, mime: String?, name: String) {
         val token = bridge.newToken()
         val js = "(function(){var x=new XMLHttpRequest();x.open('GET'," + JSONObject.quote(blobUrl) +

@@ -23,11 +23,29 @@ object Dash {
     private const val CHUNK = 2L * 1024 * 1024
     private const val MAX_SEGMENTS = 60000
     private const val MAX_WHOLE_NO_RANGE = 150L * 1024 * 1024
-    private const val THREADS = 3
+    private const val THREADS = 12
 
     private const val DRM_MESSAGE = "This stream is protected (DRM) and cannot be saved."
 
-    fun isManifest(text: String): Boolean = text.take(3000).contains("<MPD")
+    private val MPD_TAG = Regex("<(\\w+:)?MPD[\\s>]")
+
+    fun isManifest(text: String): Boolean = MPD_TAG.containsMatchIn(text.take(3000))
+
+    /** A short name for the video codec in a CODECS string such as "hvc1.2.4.L150.B0,mp4a.40.2". */
+    fun codecLabel(codecs: String?): String? {
+        if (codecs == null) return null
+        for (part in codecs.lowercase(Locale.ROOT).split(',')) {
+            val p = part.trim()
+            when {
+                p.startsWith("hvc1") || p.startsWith("hev1") -> return "H.265"
+                p.startsWith("dvh1") || p.startsWith("dvhe") -> return "Dolby Vision"
+                p.startsWith("avc") -> return "H.264"
+                p.startsWith("av01") -> return "AV1"
+                p.startsWith("vp09") || p.startsWith("vp9") -> return "VP9"
+            }
+        }
+        return null
+    }
 
     // ---------------------------------------------------------------- model
 
@@ -68,7 +86,8 @@ object Dash {
                 videos.all { it.drm } -> DRM_MESSAGE
                 else -> null
             }
-            Hls.StreamInfo(false, heights, p.live, unsupported, p.durationSec.coerceAtLeast(0.0), emptyList())
+            val codec = codecLabel(pickVideo(p.reps, Int.MAX_VALUE)?.codecs)
+            Hls.StreamInfo(false, heights, p.live, unsupported, p.durationSec.coerceAtLeast(0.0), emptyList(), codec)
         } catch (e: Exception) {
             null
         }
@@ -76,7 +95,7 @@ object Dash {
 
     // ---------------------------------------------------------------- download
 
-    internal fun download(
+    fun download(
         ctx: Context,
         manifestUrl: String,
         text: String,
@@ -87,8 +106,9 @@ object Dash {
         resumeId: String?,
         session: Hls.Session
     ): File {
-        HlsState.phase = "Reading manifest"
-        HlsState.beat()
+        val job = session.job
+        job.phase = "Reading manifest"
+        job.beat()
         val p = parse(text, manifestUrl)
         if (p.live) throw Hls.Unsupported("This is a live stream, which cannot be saved.", false)
         val video = pickVideo(p.reps, maxHeight) ?: throw Hls.Unsupported("No video found in this stream.")
@@ -161,19 +181,20 @@ object Dash {
         } else {
             null
         }
+        job.hidden = firstName
         val videoPart = File(dir, "$firstName.part")
         val audioPart = File(dir, "$firstName.audio.part")
 
-        HlsState.total = totalSegs
-        HlsState.done = startVideo
-        HlsState.phase = if (startVideo + startAudio > 0) "Resuming" else "Downloading"
+        job.total = totalSegs
+        job.done = startVideo
+        job.phase = if (startVideo + startAudio > 0) "Resuming" else "Downloading"
         if (startVideo + startAudio > 0) {
-            HlsState.note = " Resumed after " + (startVideo + startAudio) + " of " + totalSegs + " parts."
+            job.note = " Resumed after " + (startVideo + startAudio) + " of " + totalSegs + " parts."
         }
         if (p.periods > 1) {
-            HlsState.note = HlsState.note + " This stream has " + p.periods + " periods; only the longest one was saved."
+            job.note = job.note + " This stream has " + p.periods + " periods; only the longest one was saved."
         }
-        HlsState.beat()
+        job.beat()
 
         val pool = Executors.newFixedThreadPool(THREADS)
         try {
@@ -188,7 +209,7 @@ object Dash {
                 }
             }
             if (aMedia != null) {
-                HlsState.done = vMedia.segs.size + startAudio
+                job.done = vMedia.segs.size + startAudio
                 Hls.downloadTrack(
                     pool, session, aMedia, audioPart, { _, _ -> },
                     startAudio, state?.audioBytes ?: 0L
@@ -203,7 +224,7 @@ object Dash {
         } catch (e: Throwable) {
             // Keep the partial files for a later "Resume" unless the person cancelled or the stream
             // can never be saved.
-            val hopeless = HlsState.cancel || (e is Hls.Unsupported && !e.canRetryElsewhere)
+            val hopeless = job.cancel || (e is Hls.Unsupported && !e.canRetryElsewhere)
             if (state == null || hopeless) {
                 videoPart.delete()
                 audioPart.delete()
@@ -214,8 +235,8 @@ object Dash {
             pool.shutdownNow()
         }
 
-        HlsState.phase = "Finishing"
-        HlsState.beat()
+        job.phase = "Finishing"
+        job.beat()
         val joined = File(dir, firstName)
         videoPart.renameTo(joined)
         val expected = p.durationSec.coerceAtLeast(0.0)
@@ -235,15 +256,15 @@ object Dash {
             val keepAudio = File(dir, Downloads.uniqueName(dir, "$safeBase (audio)$aExt"))
             joined.renameTo(keepVideo)
             audioPart.renameTo(keepAudio)
-            HlsState.note = HlsState.note + " The sound is in a separate file (" + keepAudio.name +
+            job.note = job.note + " The sound is in a separate file (" + keepAudio.name +
                 ") because it could not be merged. 1DM+ can usually merge these."
             return keepVideo
         }
 
         // One file only. For mp4, rewrite it as a normal mp4 (fragmented files seek badly in some players).
         if (vExt == ".mp4") {
-            HlsState.phase = "Converting to mp4"
-            HlsState.beat()
+            job.phase = "Converting to mp4"
+            job.beat()
             val mp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
             val srcAudio = Hls.hasAudio(joined)
             if (Hls.mux(listOf(joined), mp4, expectedSec = expected) &&
@@ -257,7 +278,7 @@ object Dash {
         }
         val finalFile = File(dir, Downloads.uniqueName(dir, safeBase + vExt))
         val result = if (joined.renameTo(finalFile)) finalFile else joined
-        if (!Hls.hasAudio(result)) Hls.noAudioNote()
+        if (!Hls.hasAudio(result)) Hls.noAudioNote(job)
         return result
     }
 
