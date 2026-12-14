@@ -34,7 +34,8 @@ object Downloads {
         val userAgent: String?,
         val mime: String?,
         val referer: String?,
-        val name: String
+        val name: String,
+        @Volatile var cancelled: Boolean = false
     )
 
     private val pending = ConcurrentHashMap<Long, Pending>()
@@ -55,7 +56,7 @@ object Downloads {
     @Volatile private var httpMode = false
     @Volatile private var httpDone = 0L
     @Volatile private var httpTotal = 0L
-    @Volatile private var cancelled = false
+    private val httpPending = ConcurrentHashMap<String, Pending>()
 
     class Progress(val name: String, val done: Long, val total: Long, val waitingNetwork: Boolean)
 
@@ -139,7 +140,7 @@ object Downloads {
             return
         }
         if (httpMode) {
-            cancelled = true
+            activeFileName?.let { httpPending[it]?.cancelled = true }
             return
         }
         val id = activeDmId
@@ -243,7 +244,7 @@ object Downloads {
                 c.inputStream.use { input ->
                     tmp.outputStream().use { out ->
                         while (true) {
-                            if (cancelled) throw IOException("cancelled")
+                            if (p.cancelled) throw IOException("cancelled")
                             val n = input.read(buf)
                             if (n < 0) break
                             out.write(buf, 0, n)
@@ -341,12 +342,13 @@ object Downloads {
         httpMode = true
         httpDone = 0L
         httpTotal = 0L
-        cancelled = false
+        httpPending[name] = p
         toast(ctx, "Downloading $name using up to 4 connections")
         Thread {
             try {
                 threadedHttpDownload(ctx, p)
             } finally {
+                httpPending.remove(name)
                 jobFinished(false)
             }
         }.start()
@@ -471,7 +473,7 @@ object Downloads {
         } catch (e: Exception) {
             temp.delete()
             chunks.forEach { it.delete() }
-            if (!cancelled) {
+            if (!p.cancelled) {
                 val msg = "Download failed: " + (e.message ?: "unknown error")
                 val listener = failureListener
                 if (listener != null) {
