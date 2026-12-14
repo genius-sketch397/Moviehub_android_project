@@ -219,7 +219,7 @@ body.provider-mode.has-source-picker .site-view{top:calc(112px + var(--top))}
 <header class="appbar"><div class="wrap">
  <div class="bar">
   <button class="gbtn" id="hamb" aria-label="Menu"><svg><use href="#i-menu"/></svg></button>
-  <div class="brand"><div class="logo"><svg><use href="#i-play"/></svg></div><span id="brand">Movie <em>Hub</em></span></div>
+  <div class="brand"><div class="logo"><svg><use href="#i-play"/></svg></div><span id="brand">Skull <em>Cane</em></span></div>
   <button class="gbtn" id="searchBtn" aria-label="Search"><svg><use href="#i-search"/></svg></button>
   <button class="gbtn" id="filterBtn" aria-label="Sort and filter"><svg><use href="#i-filter"/></svg></button>
   <button class="gbtn" id="moreBtn" aria-label="More"><svg><use href="#i-more"/></svg></button>
@@ -236,7 +236,7 @@ body.provider-mode.has-source-picker .site-view{top:calc(112px + var(--top))}
 </div>
 
 <div class="shade" id="drawerShade"><aside class="drawer" id="drawer">
- <div class="dhead"><div class="logo"><svg><use href="#i-play"/></svg></div>Movie <em style="font-style:normal;color:var(--accent)">Hub</em></div>
+ <div class="dhead"><div class="logo"><svg><use href="#i-play"/></svg></div>Skull <em style="font-style:normal;color:var(--accent)">Cane</em></div>
  <button class="ni active" data-page="Movies"><svg><use href="#i-film"/></svg>Movies</button>
  <button class="ni" data-page="TV Shows"><svg><use href="#i-tv"/></svg>TV Shows</button>
  <button class="ni" data-page="Anime"><svg><use href="#i-star"/></svg>Anime</button>
@@ -470,7 +470,7 @@ function render(){
   if(frameNotice)frameNotice.style.display='none';
   frame.removeAttribute('sandbox');
   if(frame.dataset.loadedUrl!==providerUrl){frame.src=providerUrl;frame.dataset.loadedUrl=providerUrl;}
-  $('brand').innerHTML=state.page==='Movies'?'Movie <em>Hub</em>':state.page==='Anime'?'Anime':state.page==='TV Shows'?'TV Shows':LOCKED.includes(state.page)?catLabel(state.page):'Live TV';
+  $('brand').innerHTML=state.page==='Movies'?'Skull <em>Cane</em>':state.page==='Anime'?'Anime':state.page==='TV Shows'?'TV Shows':LOCKED.includes(state.page)?catLabel(state.page):'Live TV';
   $('secCount').textContent='';syncNav();return;
  }
  document.body.classList.remove('has-source-picker');const stalePicker=$('sourcePicker');if(stalePicker)stalePicker.remove();
@@ -481,7 +481,7 @@ function render(){
  $('secTitle').textContent=['Movies','Anime'].includes(state.page)?`${tabName} ${base}`:base;
  $('secCount').textContent=list.length?`${list.length} title${list.length>1?'s':''}`:'';
  $('tabs').style.display=['Favorites','Watched'].includes(state.page)||pending[state.page]?'none':'';
- $('brand').innerHTML=state.page==='Movies'?'Movie <em>Hub</em>':base;
+ $('brand').innerHTML=state.page==='Movies'?'Skull <em>Cane</em>':base;
  renderHero(list);
  g.innerHTML='';
  if(!list.length){const[t,d,i]=emptyMsg();g.innerHTML=`<div class="empty">${ICON(i)}<b>${t}</b>${d}${LOCKED.includes(state.page)?'<br><button class="btn primary" id="manageAdultEmpty" style="margin-top:16px">Manage '+catLabel(state.page)+' Links</button>':''}</div>`;if(LOCKED.includes(state.page)){const lp=state.page;$('manageAdultEmpty').onclick=()=>setPage(MANAGE_PAGE[lp],true)}syncNav();return}
