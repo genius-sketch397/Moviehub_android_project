@@ -25,7 +25,6 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Callable
-import java.util.concurrent.atomic.AtomicLong
 
 object Downloads {
     private const val FOLDER = "Skullcane"
@@ -395,10 +394,16 @@ object Downloads {
             val totalFromRange = Regex("/(\\d+)$").find(rangeHeader ?: "")?.groupValues?.get(1)?.toLongOrNull()
             val supportsRanges = code == HttpURLConnection.HTTP_PARTIAL && totalFromRange != null && totalFromRange > 1L
             if (!supportsRanges) {
-                // A server that ignores Range may already be sending the full response.
-                val total = probe.contentLengthLong
+                // A 200 response means Range was ignored and contains the full file.
+                // If a server returned 206 without a usable total, retry without Range.
+                if (code == HttpURLConnection.HTTP_PARTIAL) {
+                    probe.disconnect()
+                    probe = openFollowingRedirect(p.url, p)
+                    if (probe!!.responseCode !in 200..299) throw IOException("HTTP ${probe!!.responseCode}")
+                }
+                val total = probe!!.contentLengthLong
                 httpTotal = total
-                probe.inputStream.use { input ->
+                probe!!.inputStream.use { input ->
                     temp.outputStream().use { output ->
                         val buffer = ByteArray(64 * 1024)
                         while (true) {
@@ -416,14 +421,14 @@ object Downloads {
                 probe.disconnect()
                 probe = null
                 val workers = minOf(4L, total).toInt()
+                chunks.addAll((0 until workers).map { index -> File(dir, p.name + ".part" + index) })
                 val executor = Executors.newFixedThreadPool(workers)
                 try {
                     val tasks = (0 until workers).map { index ->
                         Callable<File> {
                             val start = total * index / workers
                             val end = (total * (index + 1) / workers) - 1L
-                            val part = File(dir, p.name + ".part" + index)
-                            chunks.add(part)
+                            val part = chunks[index]
                             val c = openFollowingRedirect(p.url, p, "bytes=$start-$end")
                             try {
                                 if (c.responseCode != HttpURLConnection.HTTP_PARTIAL) {
