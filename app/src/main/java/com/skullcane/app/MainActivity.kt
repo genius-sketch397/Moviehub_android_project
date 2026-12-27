@@ -20,6 +20,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.appcompat.app.AppCompatActivity
 import androidx.webkit.WebViewAssetLoader
+import org.json.JSONObject
 
 /**
  * Hosts the Skullcane HTML app (assets/www/index.html).
@@ -122,6 +123,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Receives a title selected in the in-app browser and opens the title finder. */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val q = intent.getStringExtra(EXTRA_FIND)?.trim().orEmpty()
+        if (q.isNotEmpty()) {
+            web.evaluateJavascript("window.findTitle&&window.findTitle(${JSONObject.quote(q)})", null)
+        }
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         web.saveState(outState)
@@ -146,6 +157,25 @@ class MainActivity : AppCompatActivity() {
     /** Lets the HTML menu open the native download list. */
     inner class AppBridge {
         @JavascriptInterface
+        fun searchTitles(query: String, tmdbKey: String, requestId: Int) {
+            Thread {
+                val json = try {
+                    TitleSearch.search(query, tmdbKey)
+                } catch (e: Exception) {
+                    JSONObject().put("error", e.message ?: "Title lookup failed").toString()
+                }
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        web.evaluateJavascript(
+                            "window.onTitleResults&&window.onTitleResults(${JSONObject.quote(json)},$requestId)",
+                            null
+                        )
+                    }
+                }
+            }.start()
+        }
+
+        @JavascriptInterface
         fun openDownloads() {
             runOnUiThread { startActivity(Intent(this@MainActivity, DownloadsActivity::class.java)) }
         }
@@ -153,5 +183,6 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val APP_HOST = "appassets.androidplatform.net"
+        const val EXTRA_FIND = "find_title"
     }
 }
