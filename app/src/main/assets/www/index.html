@@ -258,6 +258,7 @@ body.provider-mode.has-source-picker .site-view{top:calc(112px + var(--top))}
 </aside></div>
 
 <div class="popup" id="popup">
+ <button data-action="FindTitle"><svg><use href="#i-search"/></svg>Find a title</button>
  <button data-action="Settings"><svg><use href="#i-gear"/></svg>Settings</button>
  <button data-action="Restart"><svg><use href="#i-refresh"/></svg>Restart</button>
  <button data-action="Exit"><svg><use href="#i-exit"/></svg>Exit</button>
@@ -554,6 +555,79 @@ function openPlayer(x,u,h){
  f.src=u;p.appendChild(f);document.body.appendChild(p);
  p.querySelector('button').onclick=()=>{f.src='about:blank';p.remove()}}
 
+/* Movie and series title lookup, followed by source search links. */
+let titleReq=0;
+const TITLE_CATS=['Movies','Anime','TV Shows'];
+function titleSourceList(){
+ const out=[];
+ for(const cat of TITLE_CATS)(sourceLists[cat]||[]).forEach(src=>{if(src&&src.url)out.push({cat,src})});
+ return out;
+}
+function searchUrlFor(src,title){
+ const enc=encodeURIComponent(title), template=(src.search||'').trim();
+ if(template)return {url:template.includes('{title}')?template.split('{title}').join(enc):template,guess:false};
+ try{return {url:new URL(src.url).origin+'/?s='+enc,guess:true}}catch(e){return null}
+}
+function findTitle(q){
+ q=(q||'').trim();
+ openSheet('<h2>Find a title</h2><div class="hr"><input class="inp" id="ftIn" placeholder="Movie or series name" autocomplete="off"><button class="btn primary" id="ftGo">Find</button></div><div id="ftOut"></div>');
+ const inp=$('ftIn');inp.value=q;
+ const go=()=>{const v=inp.value.trim();if(!v)return toast('Type a title first');runTitleSearch(v)};
+ $('ftGo').onclick=go;inp.onkeydown=e=>{if(e.key==='Enter')go()};
+ if(q)runTitleSearch(q);else setTimeout(()=>inp.focus(),200);
+}
+function titleNote(out,message){const p=document.createElement('p');p.className='hint';p.textContent=message;out.appendChild(p)}
+function titleAnyway(out,q){
+ const b=document.createElement('button');b.className='btn ghost';b.style.cssText='width:100%;margin-top:10px';
+ b.textContent='Show sources for "'+q+'" anyway';b.onclick=()=>titleSources({title:q,year:''});out.appendChild(b);
+}
+function runTitleSearch(q){
+ const out=$('ftOut');if(!out)return;window._titleQ=q;
+ if(!(window.MhApp&&MhApp.searchTitles)){out.innerHTML='';titleNote(out,'Title lookup is available in the Skullcane Android app.');titleAnyway(out,q);return}
+ out.innerHTML='';titleNote(out,'Searching…');
+ MhApp.searchTitles(q,store.get('tmdbKey','')||'',++titleReq);
+}
+window.onTitleResults=(raw,id)=>{
+ if(id!==titleReq)return;const out=$('ftOut');if(!out)return;
+ const q=window._titleQ||'';let data;
+ try{data=JSON.parse(raw)}catch(e){data={error:'Could not read the search results.'}}
+ out.innerHTML='';
+ if(data.error){titleNote(out,data.error);titleAnyway(out,q);return}
+ const matches=data.results||[];
+ if(!matches.length){titleNote(out,'No matches for "'+q+'".');titleAnyway(out,q);return}
+ matches.forEach(t=>{
+  const b=document.createElement('button');b.className='btn ghost';
+  b.style.cssText='width:100%;justify-content:flex-start;gap:12px;margin-top:8px;text-align:left;height:auto;padding:8px';
+  if(t.poster&&String(t.poster).startsWith('https://')){const im=document.createElement('img');im.src=t.poster;im.alt='';im.style.cssText='width:40px;height:58px;object-fit:cover;border-radius:6px;flex:none';b.appendChild(im)}
+  const wrap=document.createElement('span');wrap.style.cssText='display:block;min-width:0';
+  const name=document.createElement('b');name.style.display='block';name.textContent=t.title;
+  const meta=document.createElement('small');meta.style.cssText='display:block;color:var(--muted)';meta.textContent=[t.year,t.type].filter(Boolean).join(' • ');
+  wrap.append(name,meta);b.appendChild(wrap);b.onclick=()=>titleSources(t);out.appendChild(b);
+ });
+ titleAnyway(out,q);
+};
+function titleSources(t){
+ openSheet('<h2></h2><p class="hint">Choose a website to search for this title.</p><div id="tsList"></div><div class="opt" style="margin-top:12px"><button class="btn ghost" id="tsBack">← Matches</button><button class="btn ghost" id="tsManage">Manage Sources</button></div>');
+ $('modalContent').querySelector('h2').textContent=t.title+(t.year?' ('+t.year+')':'');
+ const root=$('tsList');
+ const add=(label,sub,url)=>{
+  const b=document.createElement('button');b.className='btn ghost';b.style.cssText='width:100%;justify-content:flex-start;margin-top:8px;text-align:left;height:auto;padding:10px 12px';
+  const wrap=document.createElement('span');wrap.style.cssText='display:block;min-width:0';
+  const name=document.createElement('b');name.style.display='block';name.textContent=label;
+  const detail=document.createElement('small');detail.style.cssText='display:block;color:var(--muted)';detail.textContent=sub;
+  wrap.append(name,detail);b.appendChild(wrap);b.onclick=()=>{closeSheet();location.assign(url)};root.appendChild(b);
+ };
+ const saved=state.srcs[t.title];if(saved&&hostOf(saved))add('Your saved link',hostOf(saved),saved);
+ const sources=titleSourceList();
+ sources.forEach(({cat,src})=>{
+  const result=searchUrlFor(src,t.title);if(!result)return;
+  add(src.name,cat+' • '+(hostOf(result.url)||'')+(result.guess?' • search URL estimated':''),result.url);
+ });
+ if(!sources.length&&!saved)titleNote(root,'No sources yet. Add websites in Manage Sources.');
+ $('tsBack').onclick=()=>findTitle(window._titleQ||t.title);
+ $('tsManage').onclick=()=>{closeSheet();setPage('Manage Sources')};
+}
+
 function settingsSheet(){
  openSheet(`<h2>Settings</h2>
  <div class="sh">Appearance</div>
@@ -561,8 +635,12 @@ function settingsSheet(){
  <div class="sh">Ad Shield</div>
  <div class="tog" id="tStrict"><span>Only play from approved hosts</span><div class="sw${state.strict?' on':''}"></div></div>
  <div class="sh">Approved hosts</div><div id="hList"></div>
- <div class="hr"><input class="inp" id="hIn" placeholder="example.com" autocapitalize="off"><button class="btn ghost" id="hAdd">Add</button></div>`);
+ <div class="hr"><input class="inp" id="hIn" placeholder="example.com" autocapitalize="off"><button class="btn ghost" id="hAdd">Add</button></div>
+ <div class="sh">Title lookup (optional)</div>
+ <div class="hr"><input class="inp" id="tmdbIn" placeholder="TMDB API key (optional)" autocapitalize="off" autocomplete="off"><button class="btn ghost" id="tmdbSave">Save</button></div><p class="hint">Without a key, title matches use IMDb's public search.</p>`);
  document.querySelectorAll('#themes button').forEach(b=>b.onclick=()=>{state.theme=b.dataset.t;saveSettings();applyTheme();document.querySelectorAll('#themes button').forEach(x=>x.classList.toggle('active',x===b))});
+ $('tmdbIn').value=store.get('tmdbKey','')||'';
+ $('tmdbSave').onclick=()=>{store.set('tmdbKey',$('tmdbIn').value.trim());toast($('tmdbIn').value.trim()?'TMDB key saved':'TMDB key removed')};
  const list=()=>{const l=$('hList');l.innerHTML='';if(!state.hosts.size){l.innerHTML='<p class="hint">None yet. Hosts you allow will show up here.</p>';return}
   [...state.hosts].forEach(h=>{const r=document.createElement('div');r.className='hl';r.innerHTML='<span></span><button aria-label="Remove">'+ICON('close')+'</button>';r.firstChild.textContent=h;r.querySelector('button').onclick=()=>{state.hosts.delete(h);saveSettings();list()};l.appendChild(r)})};list();
  $('tStrict').onclick=()=>{state.strict=!state.strict;saveSettings();$('tStrict').querySelector('.sw').classList.toggle('on',state.strict)};
@@ -618,6 +696,7 @@ document.querySelectorAll('.ni').forEach(n=>n.onclick=()=>{const p=n.dataset.pag
  else setPage(p)});
 document.querySelectorAll('#popup button').forEach(b=>b.onclick=()=>{$('popup').classList.remove('show');const a=b.dataset.action;
  if(a==='Restart'){$('searchInput').value='';toggleSearch(false);state.sort='default';state.hideSeen=false;state.tab='TRENDING';document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',i===0));setPage('Movies');toast('App restarted.')}
+ else if(a==='FindTitle')findTitle('');
  else if(a==='Settings')settingsSheet();
  else info('Exit','You can close this browser tab to exit the app.')});
 document.querySelectorAll('.bn').forEach(b=>b.onclick=()=>{const n=b.dataset.nav;

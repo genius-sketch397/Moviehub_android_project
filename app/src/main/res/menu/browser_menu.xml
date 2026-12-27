@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <menu xmlns:android="http://schemas.android.com/apk/res/android">
     <item
+        android:id="@+id/action_find"
+        android:title="@string/menu_find" />
+    <item
         android:id="@+id/action_external"
         android:title="@string/menu_external" />
     <item

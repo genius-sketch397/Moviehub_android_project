@@ -779,6 +779,10 @@ class BrowserActivity : AppCompatActivity() {
         menu.menuInflater.inflate(R.menu.browser_menu, menu.menu)
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {
+                R.id.action_find -> {
+                    findTitleDialog()
+                    true
+                }
                 R.id.action_reload -> {
                     web.reload()
                     true
@@ -811,6 +815,39 @@ class BrowserActivity : AppCompatActivity() {
             }
         }
         menu.show()
+    }
+
+    /** Sends a selected or entered title to the main title finder. */
+    private fun findTitleDialog() {
+        web.evaluateJavascript("(function(){try{return String(window.getSelection())}catch(e){return ''}})()") { raw ->
+            val selected = try {
+                if (raw == null || raw == "null") "" else org.json.JSONArray("[$raw]").getString(0)
+            } catch (e: Exception) { "" }
+            val input = android.widget.EditText(this).apply {
+                setText(selected.trim().take(100))
+                setSingleLine()
+                hint = getString(R.string.find_title_hint)
+                setSelection(text.length)
+            }
+            val pad = (20 * resources.displayMetrics.density).toInt()
+            val box = android.widget.FrameLayout(this).apply {
+                setPadding(pad, pad / 2, pad, 0)
+                addView(input)
+            }
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle(R.string.menu_find)
+                .setView(box)
+                .setPositiveButton(R.string.find_title_go) { _, _ ->
+                    val q = input.text.toString().trim()
+                    if (q.isNotEmpty()) {
+                        startActivity(Intent(this, MainActivity::class.java)
+                            .putExtra(MainActivity.EXTRA_FIND, q)
+                            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                    }
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+        }
     }
 
     private fun openExternal() {
