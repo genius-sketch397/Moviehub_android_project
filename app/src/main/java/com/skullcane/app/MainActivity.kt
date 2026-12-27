@@ -101,6 +101,14 @@ class MainActivity : AppCompatActivity() {
                 }
                 return true
             }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                val q = intent.getStringExtra(EXTRA_FIND)?.trim().orEmpty()
+                if (q.isNotEmpty()) {
+                    view?.evaluateJavascript("window.findTitle&&window.findTitle(${JSONObject.quote(q)})", null)
+                    intent.removeExtra(EXTRA_FIND)
+                }
+            }
         }
 
         chrome = FullscreenChromeClient(this, fullscreen, content)
