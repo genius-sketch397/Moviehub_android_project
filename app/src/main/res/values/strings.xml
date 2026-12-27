@@ -18,6 +18,9 @@
     <string name="shield_off_toast">Shield OFF for %1$s. Tap the shield again to turn it back on.</string>
     <string name="close">Close</string>
     <string name="more">More</string>
+    <string name="menu_find">Find a title</string>
+    <string name="find_title_hint">Movie or series name</string>
+    <string name="find_title_go">Find</string>
     <string name="menu_reload">Reload</string>
     <string name="menu_forward">Forward</string>
     <string name="menu_external">Open in external browser</string>
