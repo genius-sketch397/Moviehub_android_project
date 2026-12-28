@@ -40,3 +40,25 @@
 
 ## Build
 The Gradle wrapper (Gradle 8.7) is included: `./gradlew assembleDebug`
+
+## Downloads
+
+- `DownloadCenter.kt` runs up to 3 downloads at once (`MAX_ACTIVE`); the rest wait in line. Any download can be paused and resumed, also after the app was closed.
+- `FileDownloader.kt` saves plain files over 8 connections at once (`CONNECTIONS`), cutting the file into blocks, remembering finished blocks so a pause loses almost nothing. Servers that cannot send parts of a file use one normal connection (cannot be paused).
+- Streams (HLS and DASH) fetch up to 12 parts in parallel (`THREADS`) and keep the in-memory buffer small (`BUFFER_BUDGET`), and stop at a safe point when paused.
+
+## What came from the test labs
+
+- **Browser headers are copied (BrowserActivity, Hls.open).** For each detected video the app keeps the headers the
+  page's own player sent (for example the custom `x-...` token of H.265 DASH streams) and replays them on the playlist,
+  every segment, the key and file downloads. They are only sent to the same site, and saved with a paused download.
+- **Cookies are remembered.** `Set-Cookie` answers go into the WebView cookie store, so later requests carry them.
+- **Refusals are handled.** On a 401/403 the download tries other ways of asking (the playlist's query on every URL,
+  the site's own address as Referer, no Referer/Origin, other user agents, no copied headers, a Range header),
+  keeps the first that works, and continues (`Hls.Session.adapt`).
+- **Merging (Merger, Mp4Join, Mp4Writer, MediaTools).** Fragmented mp4 video + sound is joined in seconds without
+  re-encoding; H.264 + AAC from .ts files is written by the app's own writer (MediaMuxer gave a blue picture on some
+  phones); other formats use MediaMuxer with the fixes for negative start times, several SPS/PPS and the first
+  key frame; the original muxer code is the last fallback. Merge steps go to Logcat, tag `SkullcaneMerge`.
+- **H.265 preference.** Settings has a switch "Prefer H.265 when a video offers both" (default on); it breaks ties
+  between equal qualities for DASH and HLS.
