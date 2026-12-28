@@ -6,5 +6,6 @@ class SkullcaneApp : Application() {
     override fun onCreate() {
         super.onCreate()
         AdBlocker.init(this)
+        Prefs.init(this)
     }
 }

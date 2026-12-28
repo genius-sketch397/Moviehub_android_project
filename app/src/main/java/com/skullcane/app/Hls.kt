@@ -318,40 +318,40 @@ object Hls {
         if (audio != null) {
             // Merge into a temporary file first: "joined" may already carry the final name.
             val mp4 = File(dir, "$firstName.muxed.part")
-            if (mux(listOf(joined, audioPart), mp4, requireAudioFromLast = true, expectedSec = video.duration) &&
-                looksComplete(mp4, joined)
-            ) {
+            if (Merger.mergeAv(joined, audioPart, mp4, video.duration, fmp4, job)) {
                 joined.delete()
                 audioPart.delete()
                 val finalMp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
                 return if (mp4.renameTo(finalMp4)) finalMp4 else mp4
             }
             mp4.delete()
-            // Could not merge (often an audio codec Android's mp4 writer does not support): keep both.
+            // Preserve both downloaded tracks if no valid combined file can be made.
             val keepAudio = File(dir, Downloads.uniqueName(dir, "$safeBase (audio).ts"))
             audioPart.renameTo(keepAudio)
             job.note = " The sound is in a separate file (" + keepAudio.name +
-                ") because it could not be merged. 1DM+ can usually merge these."
+                ") because this phone could not merge the tracks."
             return joined
         }
         var srcAudio = false
         if (!fmp4) {
-            job.phase = "Converting to mp4"
-            job.beat()
             srcAudio = tsHasAudio(joined)
             val mp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
-            // Only accept the mp4 if it kept the sound the .ts really contains.
-            if (mux(listOf(joined), mp4, expectedSec = video.duration) &&
-                looksComplete(mp4, joined) &&
-                (!srcAudio || hasAudio(mp4))
-            ) {
+            if (Merger.convertOne(joined, mp4, video.duration, srcAudio, job)) {
                 joined.delete()
                 return mp4
             }
             mp4.delete()
             job.note = " Kept as .ts: converting to mp4 did not finish correctly on this phone, " +
                 "so the original download was not touched."
-
+        } else {
+            // Fragmented MP4 can be fast-reindexed without decoding; if that is unsupported, retain it.
+            val mp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
+            srcAudio = hasAudio(joined)
+            if (Merger.convertOne(joined, mp4, video.duration, srcAudio, job)) {
+                joined.delete()
+                return mp4
+            }
+            mp4.delete()
         }
         if (!srcAudio && !hasAudio(joined)) noAudioNote(job)
         return joined

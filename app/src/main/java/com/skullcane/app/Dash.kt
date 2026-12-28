@@ -243,34 +243,27 @@ object Dash {
 
         if (aMedia != null) {
             val mp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
-            if (Hls.mux(listOf(joined, audioPart), mp4, requireAudioFromLast = true, expectedSec = expected) &&
-                Hls.looksComplete(mp4, joined)
-            ) {
+            if (Merger.mergeAv(joined, audioPart, mp4, expected, true, job)) {
                 joined.delete()
                 audioPart.delete()
                 return mp4
             }
             mp4.delete()
-            // Could not merge (often a codec Android's mp4 writer does not support): keep both files.
+            // Keep the original tracks untouched if no safe merged output can be produced.
             val keepVideo = File(dir, Downloads.uniqueName(dir, "$safeBase (video)$vExt"))
             val keepAudio = File(dir, Downloads.uniqueName(dir, "$safeBase (audio)$aExt"))
             joined.renameTo(keepVideo)
             audioPart.renameTo(keepAudio)
             job.note = job.note + " The sound is in a separate file (" + keepAudio.name +
-                ") because it could not be merged. 1DM+ can usually merge these."
+                ") because this phone could not merge the tracks."
             return keepVideo
         }
 
-        // One file only. For mp4, rewrite it as a normal mp4 (fragmented files seek badly in some players).
+        // Re-index a fragmented MP4 without decoding when possible; retain the original if conversion fails.
         if (vExt == ".mp4") {
-            job.phase = "Converting to mp4"
-            job.beat()
             val mp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
             val srcAudio = Hls.hasAudio(joined)
-            if (Hls.mux(listOf(joined), mp4, expectedSec = expected) &&
-                Hls.looksComplete(mp4, joined) &&
-                (!srcAudio || Hls.hasAudio(mp4))
-            ) {
+            if (Merger.convertOne(joined, mp4, expected, srcAudio, job)) {
                 joined.delete()
                 return mp4
             }
