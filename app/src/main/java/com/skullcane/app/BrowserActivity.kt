@@ -76,6 +76,27 @@ class BrowserActivity : AppCompatActivity() {
         @Volatile var size = -1L
         @Volatile var durationMs = -1L
         @Volatile var mime: String? = null
+
+        /** Headers the browser sent for this video (custom tokens included): replayed when downloading it. */
+        @Volatile var headers: Map<String, String> = emptyMap()
+    }
+
+    /** Custom (x-...) headers the page sent on any request, by site: tokens are often shared by a video's files. */
+    private val siteHeaders = java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>()
+
+    private fun customHeaders(h: Map<String, String>?): Map<String, String> =
+        h?.filterKeys { it.startsWith("x-", ignoreCase = true) && !it.equals("X-Requested-With", ignoreCase = true) } ?: emptyMap()
+
+    /** What to send with a download of [d]: the headers of its own request plus the site's custom tokens. */
+    private fun headersFor(d: Detected): Map<String, String> {
+        val out = HashMap<String, String>(d.headers)
+        val host = try { java.net.URL(d.url).host } catch (e: Exception) { null }
+        if (host != null) {
+            siteHeaders[siteKey(host)]?.forEach { (k, v) ->
+                if (out.keys.none { it.equals(k, ignoreCase = true) }) out[k] = v
+            }
+        }
+        return out
     }
 
     private val probePool = java.util.concurrent.Executors.newFixedThreadPool(2)
@@ -187,7 +208,16 @@ class BrowserActivity : AppCompatActivity() {
                     !(shield.isOn(pageSite) && AdBlocker.isBlocked(r.url.host))
                 ) {
                     val dash = looksLikeDash(r.url)
-                    noteVideo(r.url, r.requestHeaders["Referer"] ?: pageUrl, looksLikePlaylist(r.url) || dash, dash)
+                    noteVideo(
+                        r.url, r.requestHeaders["Referer"] ?: pageUrl, looksLikePlaylist(r.url) || dash, dash,
+                        r.requestHeaders ?: emptyMap()
+                    )
+                }
+                // Remember custom tokens the page puts on requests to a site, so a video's other files can use them.
+                if (r.method == "GET") {
+                    val custom = customHeaders(r.requestHeaders)
+                    val h = r.url.host
+                    if (custom.isNotEmpty() && h != null) siteHeaders[siteKey(h)] = custom
                 }
                 if (r.isForMainFrame) return null
                 if (!shield.isOn(pageSite)) return null
@@ -537,11 +567,26 @@ class BrowserActivity : AppCompatActivity() {
     }
 
     /** Called on a background thread for every video file the page requests. */
-    private fun noteVideo(uri: Uri, referer: String?, stream: Boolean, dash: Boolean = false) {
+    private fun noteVideo(
+        uri: Uri,
+        referer: String?,
+        stream: Boolean,
+        dash: Boolean = false,
+        headers: Map<String, String> = emptyMap()
+    ) {
         val key = keyOf(uri)
         val item: Detected = synchronized(detected) {
-            if (detected.size >= 40 || detected.any { it.key == key }) return
-            Detected(key, uri.toString(), referer, stream, dash).also { detected.add(it) }
+            val existing = detected.firstOrNull { it.key == key }
+            if (existing != null) {
+                // The same video asked for again: keep the richer set of headers (the first request may lack the token).
+                if (headers.size > existing.headers.size) existing.headers = HashMap(headers)
+                return
+            }
+            if (detected.size >= 40) return
+            Detected(key, uri.toString(), referer, stream, dash).also {
+                it.headers = HashMap(headers)
+                detected.add(it)
+            }
         }
         runOnUiThread { updateVideoButton() }
         if (!stream) {
@@ -557,9 +602,9 @@ class BrowserActivity : AppCompatActivity() {
             probePool.execute {
                 try {
                     item.info = if (dash) {
-                        Dash.probe(item.url, referer ?: pageUrl, ua)
+                        Dash.probe(item.url, referer ?: pageUrl, ua, item.headers)
                     } else {
-                        Hls.probe(item.url, referer ?: pageUrl, ua)
+                        Hls.probe(item.url, referer ?: pageUrl, ua, item.headers)
                     }
                 } catch (e: Exception) {
                     // leave it unprobed
@@ -573,8 +618,10 @@ class BrowserActivity : AppCompatActivity() {
     /** Finds the size and length of a plain video file so the list can tell videos apart. */
     private fun probeFile(item: Detected, referer: String?, ua: String?) {
         val headers = HashMap<String, String>()
-        if (!referer.isNullOrBlank()) headers["Referer"] = referer
-        if (!ua.isNullOrBlank()) headers["User-Agent"] = ua
+        val skip = setOf("range", "host", "content-length", "connection", "accept-encoding", "cookie")
+        for ((k, v) in item.headers) if (k.lowercase() !in skip) headers[k] = v
+        if (!referer.isNullOrBlank() && headers.keys.none { it.equals("Referer", true) }) headers["Referer"] = referer
+        if (!ua.isNullOrBlank() && headers.keys.none { it.equals("User-Agent", true) }) headers["User-Agent"] = ua
         CookieManager.getInstance().getCookie(item.url)?.let { headers["Cookie"] = it }
         try {
             val c = java.net.URL(item.url).openConnection() as java.net.HttpURLConnection
@@ -723,7 +770,7 @@ class BrowserActivity : AppCompatActivity() {
         val ua = web.settings.userAgentString
         if (!d.stream) {
             val m = d.mime?.takeIf { it.startsWith("video/") || it == "application/octet-stream" }
-            Downloads.enqueue(this, d.url, ua, null, m, d.referer ?: web.url, chosenName)
+            Downloads.enqueue(this, d.url, ua, null, m, d.referer ?: web.url, chosenName, headersFor(d))
             return
         }
         val info = d.info
@@ -738,8 +785,9 @@ class BrowserActivity : AppCompatActivity() {
         val name = chosenName.take(80)
         val referer = d.referer ?: web.url
         val heights = info?.heights ?: emptyList()
+        val extra = headersFor(d)
         if (heights.size < 2) {
-            HlsService.start(this, d.url, referer, ua, name)
+            HlsService.start(this, d.url, referer, ua, name, Int.MAX_VALUE, extra)
             return
         }
         val labels = ArrayList<String>()
@@ -749,7 +797,7 @@ class BrowserActivity : AppCompatActivity() {
             .setTitle(R.string.quality_title)
             .setItems(labels.toTypedArray()) { _, i ->
                 val max = if (i == 0) Int.MAX_VALUE else heights[i - 1]
-                HlsService.start(this, d.url, referer, ua, name, max)
+                HlsService.start(this, d.url, referer, ua, name, max, extra)
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
@@ -779,6 +827,10 @@ class BrowserActivity : AppCompatActivity() {
         menu.menuInflater.inflate(R.menu.browser_menu, menu.menu)
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {
+                R.id.action_find -> {
+                    findTitleDialog()
+                    true
+                }
                 R.id.action_reload -> {
                     web.reload()
                     true
@@ -988,6 +1040,39 @@ class BrowserActivity : AppCompatActivity() {
 
         fun start(ctx: Context, url: String) {
             ctx.startActivity(Intent(ctx, BrowserActivity::class.java).putExtra(EXTRA_URL, url))
+        }
+    }
+
+    /** Sends a selected or entered title to the main title finder. */
+    private fun findTitleDialog() {
+        web.evaluateJavascript("(function(){try{return String(window.getSelection())}catch(e){return ''}})()") { raw ->
+            val selected = try {
+                if (raw == null || raw == "null") "" else org.json.JSONArray("[$raw]").getString(0)
+            } catch (e: Exception) { "" }
+            val input = android.widget.EditText(this).apply {
+                setText(selected.trim().take(100))
+                setSingleLine()
+                hint = getString(R.string.find_title_hint)
+                setSelection(text.length)
+            }
+            val pad = (20 * resources.displayMetrics.density).toInt()
+            val box = android.widget.FrameLayout(this).apply {
+                setPadding(pad, pad / 2, pad, 0)
+                addView(input)
+            }
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle(R.string.menu_find)
+                .setView(box)
+                .setPositiveButton(R.string.find_title_go) { _, _ ->
+                    val q = input.text.toString().trim()
+                    if (q.isNotEmpty()) {
+                        startActivity(Intent(this, MainActivity::class.java)
+                            .putExtra(MainActivity.EXTRA_FIND, q)
+                            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                    }
+                }
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
         }
     }
 }

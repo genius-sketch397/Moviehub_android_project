@@ -90,13 +90,14 @@ object Downloads {
         contentDisposition: String?,
         mime: String?,
         referer: String?,
-        customName: String? = null
+        customName: String? = null,
+        extra: Map<String, String> = emptyMap()
     ) {
         try {
             val guessed = sanitize(URLUtil.guessFileName(url, contentDisposition, mime))
             val base = if (customName.isNullOrBlank()) guessed else withExtension(sanitize(customName), guessed)
             val app = ctx.applicationContext
-            DownloadCenter.submit(app, FileDownloader.create(app, url, referer, userAgent, base))
+            DownloadCenter.submit(app, FileDownloader.create(app, url, referer, userAgent, base, extra))
         } catch (e: Exception) {
             Toast.makeText(ctx, "Download failed: " + (e.message ?: "unknown error"), Toast.LENGTH_LONG).show()
         }
@@ -154,6 +155,15 @@ object Downloads {
 class DownloadBridge(private val ctx: Context) {
     @Volatile
     private var token: String? = null
+
+    /** The web Settings sheet tells the app which codec to prefer when a video offers both. */
+    @JavascriptInterface
+    fun setPreferHevc(on: Boolean) {
+        Prefs.setPreferHevc(ctx, on)
+    }
+
+    @JavascriptInterface
+    fun preferHevc(): Boolean = Prefs.preferHevc
 
     fun newToken(): String {
         val t = UUID.randomUUID().toString()

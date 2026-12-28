@@ -17,7 +17,8 @@ object HlsResume {
         val referer: String?,
         val ua: String?,
         val name: String,
-        val maxHeight: Int
+        val maxHeight: Int,
+        val extra: Map<String, String> = emptyMap()
     ) {
         var firstName: String = ""
         var fmp4: Boolean = false
@@ -47,6 +48,7 @@ object HlsResume {
             .put("ua", s.ua ?: JSONObject.NULL)
             .put("name", s.name)
             .put("maxHeight", s.maxHeight)
+            .put("extra", JSONObject(s.extra))
             .put("firstName", s.firstName)
             .put("fmp4", s.fmp4)
             .put("total", s.total)
@@ -68,6 +70,13 @@ object HlsResume {
     @Synchronized
     fun load(ctx: Context, id: String): State? = read(file(ctx, id))
 
+    private fun readExtra(o: JSONObject): Map<String, String> {
+        val e = o.optJSONObject("extra") ?: return emptyMap()
+        val out = HashMap<String, String>()
+        for (k in e.keys()) out[k] = e.optString(k)
+        return out
+    }
+
     private fun read(f: File): State? {
         return try {
             if (!f.exists()) return null
@@ -78,7 +87,8 @@ object HlsResume {
                 referer = if (o.isNull("referer")) null else o.getString("referer"),
                 ua = if (o.isNull("ua")) null else o.getString("ua"),
                 name = o.getString("name"),
-                maxHeight = o.optInt("maxHeight", Int.MAX_VALUE)
+                maxHeight = o.optInt("maxHeight", Int.MAX_VALUE),
+                extra = readExtra(o)
             ).also {
                 it.firstName = o.optString("firstName", "")
                 it.fmp4 = o.optBoolean("fmp4", false)
