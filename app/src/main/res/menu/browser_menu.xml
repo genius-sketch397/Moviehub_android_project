@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <menu xmlns:android="http://schemas.android.com/apk/res/android">
     <item
+        android:id="@+id/action_find"
+        android:title="@string/menu_find" />
+    <item
         android:id="@+id/action_external"
         android:title="@string/menu_external" />
     <item
@@ -21,4 +24,29 @@
     <item
         android:id="@+id/action_update_list"
         android:title="@string/menu_update_list" />
+    <item
+        android:id="@+id/action_quality"
+        android:title="@string/menu_quality" />
+    <item
+        android:id="@+id/action_desktop"
+        android:checkable="true"
+        android:title="@string/menu_desktop" />
+    <item
+        android:id="@+id/action_engine"
+        android:title="@string/menu_engine" />
+    <item
+        android:id="@+id/action_add_bookmark"
+        android:title="@string/menu_add_bookmark" />
+    <item
+        android:id="@+id/action_bookmarks"
+        android:title="@string/menu_bookmarks" />
+    <item
+        android:id="@+id/action_history"
+        android:title="@string/menu_history" />
+    <item
+        android:id="@+id/action_clear"
+        android:title="@string/menu_clear" />
+    <item
+        android:id="@+id/action_batch"
+        android:title="@string/menu_batch" />
 </menu>

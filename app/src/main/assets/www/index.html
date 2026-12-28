@@ -191,10 +191,16 @@ body.provider-mode.has-source-picker .site-view{top:calc(112px + var(--top))}
 .bn svg{font-size:22px}.bn.active{color:#fff;background:var(--glass2)}.bn.active svg{color:var(--accent)}
 @media(min-width:700px){.grid{grid-template-columns:repeat(5,minmax(0,1fr));gap:28px 16px}.hero img{width:150px}.hero .in{padding:32px;min-height:300px}.title{font-size:15px}.sheet{border-radius:30px;margin-bottom:5vh}.sheetShade{align-items:center}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+.bgfx canvas{position:absolute;left:0;bottom:0;width:100%;height:100%}
+.bgfx.waves-on i{display:none}
+#waveBtn{position:fixed;right:14px;bottom:calc(92px + var(--bot));z-index:25;width:40px;height:40px;border-radius:50%;border:1px solid var(--stroke);background:var(--nav);color:var(--accent);font-size:13px}
+body.provider-mode #waveBtn{display:none}
+.wopt{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.wopt .btn.on{outline:2px solid var(--accent)}
 </style></head><body>
 <div class="bgfx" aria-hidden="true"><i></i><i></i><i></i></div>
 <svg width="0" height="0" style="position:absolute"><defs>
-<symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h10M4 17h16"/></symbol>
+<symbol id="i-globe" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></symbol><symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h10M4 17h16"/></symbol>
 <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
 <symbol id="i-filter" viewBox="0 0 24 24"><path d="M4 6h16M7 12h10M10 18h4"/></symbol>
 <symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="12" cy="19" r="1.2"/></symbol>
@@ -237,6 +243,7 @@ body.provider-mode.has-source-picker .site-view{top:calc(112px + var(--top))}
 
 <div class="shade" id="drawerShade"><aside class="drawer" id="drawer">
  <div class="dhead"><div class="logo"><svg><use href="#i-play"/></svg></div>Skull <em style="font-style:normal;color:var(--accent)">Cane</em></div>
+ <button class="ni" type="button" data-native="browser"><svg><use href="#i-globe"/></svg>Browser</button>
  <button class="ni active" data-page="Movies"><svg><use href="#i-film"/></svg>Movies</button>
  <button class="ni" data-page="TV Shows"><svg><use href="#i-tv"/></svg>TV Shows</button>
  <button class="ni" data-page="Anime"><svg><use href="#i-star"/></svg>Anime</button>
@@ -258,6 +265,7 @@ body.provider-mode.has-source-picker .site-view{top:calc(112px + var(--top))}
 </aside></div>
 
 <div class="popup" id="popup">
+ <button data-action="FindTitle"><svg><use href="#i-search"/></svg>Find a title</button>
  <button data-action="Settings"><svg><use href="#i-gear"/></svg>Settings</button>
  <button data-action="Restart"><svg><use href="#i-refresh"/></svg>Restart</button>
  <button data-action="Exit"><svg><use href="#i-exit"/></svg>Exit</button>
@@ -337,8 +345,10 @@ const matches=(h,d)=>h===d||h.endsWith('.'+d);
 const isBlocked=h=>AD_BLOCK.some(d=>matches(h,d));
 const isAllowed=h=>[...state.hosts].some(d=>matches(h,d));
 const srcOf=x=>x.source||state.srcs[x.title]||'';
-const saveSettings=()=>{store.set('theme',state.theme);store.set('hosts',[...state.hosts]);store.set('src',state.srcs);store.set('strict',state.strict)};
+const saveSettings=()=>{store.set('hevc',state.hevc);store.set('theme',state.theme);store.set('hosts',[...state.hosts]);store.set('src',state.srcs);store.set('strict',state.strict)};
 state.theme=store.get('theme','dark');
+state.hevc=store.get('hevc',true);
+try{MhBridge.setPreferHevc(state.hevc!==false)}catch(e){}
 const mq=window.matchMedia?matchMedia('(prefers-color-scheme: light)'):null;
 function applyTheme(){const l=state.theme==='light'||(state.theme==='system'&&mq&&mq.matches);
  document.documentElement.dataset.theme=l?'light':'dark';
@@ -554,18 +564,105 @@ function openPlayer(x,u,h){
  f.src=u;p.appendChild(f);document.body.appendChild(p);
  p.querySelector('button').onclick=()=>{f.src='about:blank';p.remove()}}
 
+/* Movie and series title lookup, followed by source search links. */
+let titleReq=0;
+const TITLE_CATS=['Movies','Anime','TV Shows'];
+function titleSourceList(){
+ const out=[];
+ for(const cat of TITLE_CATS)(sourceLists[cat]||[]).forEach(src=>{if(src&&src.url)out.push({cat,src})});
+ return out;
+}
+function searchUrlFor(src,title){
+ const enc=encodeURIComponent(title), template=(src.search||'').trim();
+ if(template)return {url:template.includes('{title}')?template.split('{title}').join(enc):template,guess:false};
+ try{return {url:new URL(src.url).origin+'/?s='+enc,guess:true}}catch(e){return null}
+}
+function findTitle(q){
+ q=(q||'').trim();
+ openSheet('<h2>Find a title</h2><div class="hr"><input class="inp" id="ftIn" placeholder="Movie or series name" autocomplete="off"><button class="btn primary" id="ftGo">Find</button></div><div id="ftOut"></div>');
+ const inp=$('ftIn');inp.value=q;
+ const go=()=>{const v=inp.value.trim();if(!v)return toast('Type a title first');runTitleSearch(v)};
+ $('ftGo').onclick=go;inp.onkeydown=e=>{if(e.key==='Enter')go()};
+ if(q)runTitleSearch(q);else setTimeout(()=>inp.focus(),200);
+}
+function titleNote(out,message){const p=document.createElement('p');p.className='hint';p.textContent=message;out.appendChild(p)}
+function titleAnyway(out,q){
+ const b=document.createElement('button');b.className='btn ghost';b.style.cssText='width:100%;margin-top:10px';
+ b.textContent='Show sources for "'+q+'" anyway';b.onclick=()=>titleSources({title:q,year:''});out.appendChild(b);
+}
+function runTitleSearch(q){
+ const out=$('ftOut');if(!out)return;window._titleQ=q;
+ if(!(window.MhApp&&MhApp.searchTitles)){out.innerHTML='';titleNote(out,'Title lookup is available in the Skullcane Android app.');titleAnyway(out,q);return}
+ out.innerHTML='';titleNote(out,'Searching…');
+ MhApp.searchTitles(q,store.get('tmdbKey','')||'',++titleReq);
+}
+window.onTitleResults=(raw,id)=>{
+ if(id!==titleReq)return;const out=$('ftOut');if(!out)return;
+ const q=window._titleQ||'';let data;
+ try{data=JSON.parse(raw)}catch(e){data={error:'Could not read the search results.'}}
+ out.innerHTML='';
+ if(data.error){titleNote(out,data.error);titleAnyway(out,q);return}
+ const matches=data.results||[];
+ if(!matches.length){titleNote(out,'No matches for "'+q+'".');titleAnyway(out,q);return}
+ matches.forEach(t=>{
+  const b=document.createElement('button');b.className='btn ghost';
+  b.style.cssText='width:100%;justify-content:flex-start;gap:12px;margin-top:8px;text-align:left;height:auto;padding:8px';
+  if(t.poster&&String(t.poster).startsWith('https://')){const im=document.createElement('img');im.src=t.poster;im.alt='';im.style.cssText='width:40px;height:58px;object-fit:cover;border-radius:6px;flex:none';b.appendChild(im)}
+  const wrap=document.createElement('span');wrap.style.cssText='display:block;min-width:0';
+  const name=document.createElement('b');name.style.display='block';name.textContent=t.title;
+  const meta=document.createElement('small');meta.style.cssText='display:block;color:var(--muted)';meta.textContent=[t.year,t.type].filter(Boolean).join(' • ');
+  wrap.append(name,meta);b.appendChild(wrap);b.onclick=()=>titleSources(t);out.appendChild(b);
+ });
+ titleAnyway(out,q);
+};
+function titleSources(t){
+ openSheet('<h2></h2><p class="hint">Choose a website to search for this title.</p><div id="tsList"></div><div class="opt" style="margin-top:12px"><button class="btn ghost" id="tsBack">← Matches</button><button class="btn ghost" id="tsManage">Manage Sources</button></div>');
+ $('modalContent').querySelector('h2').textContent=t.title+(t.year?' ('+t.year+')':'');
+ const root=$('tsList');
+ const add=(label,sub,url)=>{
+  const b=document.createElement('button');b.className='btn ghost';b.style.cssText='width:100%;justify-content:flex-start;margin-top:8px;text-align:left;height:auto;padding:10px 12px';
+  const wrap=document.createElement('span');wrap.style.cssText='display:block;min-width:0';
+  const name=document.createElement('b');name.style.display='block';name.textContent=label;
+  const detail=document.createElement('small');detail.style.cssText='display:block;color:var(--muted)';detail.textContent=sub;
+  wrap.append(name,detail);b.appendChild(wrap);b.onclick=()=>{closeSheet();location.assign(url)};root.appendChild(b);
+ };
+ const saved=state.srcs[t.title];if(saved&&hostOf(saved))add('Your saved link',hostOf(saved),saved);
+ const sources=titleSourceList();
+ sources.forEach(({cat,src})=>{
+  const result=searchUrlFor(src,t.title);if(!result)return;
+  add(src.name,cat+' • '+(hostOf(result.url)||'')+(result.guess?' • search URL estimated':''),result.url);
+ });
+ if(!sources.length&&!saved)titleNote(root,'No sources yet. Add websites in Manage Sources.');
+ $('tsBack').onclick=()=>findTitle(window._titleQ||t.title);
+ $('tsManage').onclick=()=>{closeSheet();setPage('Manage Sources')};
+}
+
 function settingsSheet(){
  openSheet(`<h2>Settings</h2>
  <div class="sh">Appearance</div>
  <div class="opt" id="themes">${[['dark','Dark'],['light','Light'],['system','System']].map(([k,l])=>`<button class="btn ghost${state.theme===k?' active':''}" data-t="${k}">${l}</button>`).join('')}</div>
  <div class="sh">Ad Shield</div>
  <div class="tog" id="tStrict"><span>Only play from approved hosts</span><div class="sw${state.strict?' on':''}"></div></div>
+ <div class="tog" id="tHevc"><span>Prefer H.265 (smaller files) when a video offers both</span><div class="sw${state.hevc!==false?' on':''}"></div></div>
+ <div class="sh">Animated background</div>
+ <div class="tog" id="tWave"><span>Waves</span><div class="sw${waves.s.on?' on':''}"></div></div>
+ <div class="tog" id="tWavePause"><span>Pause (freeze the waves)</span><div class="sw${waves.s.paused?' on':''}"></div></div>
+ <div class="wopt">${Object.keys(waves.colors).map(k=>`<button class="btn ghost${waves.s.color===k?' on':''}" data-wc="${k}">${k}</button>`).join('')}</div>
+ <div class="wopt">${[['Slow',.5],['Normal',1],['Fast',2]].map(x=>`<button class="btn ghost${waves.s.speed===x[1]?' on':''}" data-ws="${x[1]}">${x[0]}</button>`).join('')}</div>
  <div class="sh">Approved hosts</div><div id="hList"></div>
- <div class="hr"><input class="inp" id="hIn" placeholder="example.com" autocapitalize="off"><button class="btn ghost" id="hAdd">Add</button></div>`);
+ <div class="hr"><input class="inp" id="hIn" placeholder="example.com" autocapitalize="off"><button class="btn ghost" id="hAdd">Add</button></div>
+ <div class="sh">Title lookup (optional)</div>
+ <div class="hr"><input class="inp" id="tmdbIn" placeholder="TMDB API key (optional)" autocapitalize="off" autocomplete="off"><button class="btn ghost" id="tmdbSave">Save</button></div><p class="hint">Without a key, title matches use IMDb's public search.</p>`);
  document.querySelectorAll('#themes button').forEach(b=>b.onclick=()=>{state.theme=b.dataset.t;saveSettings();applyTheme();document.querySelectorAll('#themes button').forEach(x=>x.classList.toggle('active',x===b))});
+ $('tmdbIn').value=store.get('tmdbKey','')||'';
+ $('tmdbSave').onclick=()=>{store.set('tmdbKey',$('tmdbIn').value.trim());toast($('tmdbIn').value.trim()?'TMDB key saved':'TMDB key removed')};
  const list=()=>{const l=$('hList');l.innerHTML='';if(!state.hosts.size){l.innerHTML='<p class="hint">None yet. Hosts you allow will show up here.</p>';return}
   [...state.hosts].forEach(h=>{const r=document.createElement('div');r.className='hl';r.innerHTML='<span></span><button aria-label="Remove">'+ICON('close')+'</button>';r.firstChild.textContent=h;r.querySelector('button').onclick=()=>{state.hosts.delete(h);saveSettings();list()};l.appendChild(r)})};list();
  $('tStrict').onclick=()=>{state.strict=!state.strict;saveSettings();$('tStrict').querySelector('.sw').classList.toggle('on',state.strict)};
+ $('tHevc').onclick=()=>{state.hevc=!(state.hevc!==false);saveSettings();try{MhBridge.setPreferHevc(state.hevc)}catch(e){}$('tHevc').querySelector('.sw').classList.toggle('on',state.hevc)};
+ $('tWave').onclick=()=>{waves.set({on:!waves.s.on});$('tWave').querySelector('.sw').classList.toggle('on',waves.s.on)};
+ $('tWavePause').onclick=()=>{waves.set({paused:!waves.s.paused});$('tWavePause').querySelector('.sw').classList.toggle('on',waves.s.paused)};
+ [['wc','color',String],['ws','speed',Number]].forEach(([a,key,type])=>document.querySelectorAll(`[data-${a}]`).forEach(b=>b.onclick=()=>{waves.set({[key]:type(b.dataset[a])});document.querySelectorAll(`[data-${a}]`).forEach(x=>x.classList.toggle('on',x===b))}));
  $('hAdd').onclick=()=>{let v=$('hIn').value.trim().toLowerCase().replace(/^https?:\/\//,'').split('/')[0];if(!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(v))return toast('Enter a domain like example.com');if(isBlocked(v))return toast('That domain is a known ad network');state.hosts.add(v);saveSettings();$('hIn').value='';list()};
 }
 
@@ -607,6 +704,7 @@ $('filterBtn').onclick=filterSheet;
 document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('active',t===b));state.tab=b.dataset.tab;render()});
 document.querySelectorAll('.ni').forEach(n=>n.onclick=()=>{const p=n.dataset.page;drawer(false);
  if(n.dataset.favLink){favLinkEntry(n.dataset.favLink);return}
+ if(n.dataset.native==='browser'){if(window.MhApp&&MhApp.openBrowser)MhApp.openBrowser();else info('Browser','The browser is available in the Android app.');return}
  if(n.dataset.native==='downloads'){if(window.MhApp&&MhApp.openDownloads)MhApp.openDownloads();else info('Downloads','The download list is available in the Android app.');return}
  if(n.dataset.provider){
   const provider=n.dataset.provider;
@@ -618,6 +716,7 @@ document.querySelectorAll('.ni').forEach(n=>n.onclick=()=>{const p=n.dataset.pag
  else setPage(p)});
 document.querySelectorAll('#popup button').forEach(b=>b.onclick=()=>{$('popup').classList.remove('show');const a=b.dataset.action;
  if(a==='Restart'){$('searchInput').value='';toggleSearch(false);state.sort='default';state.hideSeen=false;state.tab='TRENDING';document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',i===0));setPage('Movies');toast('App restarted.')}
+ else if(a==='FindTitle')findTitle('');
  else if(a==='Settings')settingsSheet();
  else info('Exit','You can close this browser tab to exit the app.')});
 document.querySelectorAll('.bn').forEach(b=>b.onclick=()=>{const n=b.dataset.nav;
@@ -641,4 +740,48 @@ function restoreReturn(){
  return true}
 window.addEventListener('pageshow',e=>{if(!e.persisted)return;if(restoreReturn())render();else if(ALL_SOURCE_CATEGORIES.includes(state.page)&&needsTopLevel(sourceFor(state.page)))setPage('Movies')});
 restoreReturn();saveLists();render();
-</script></body></html>
+</script><button id="waveBtn" type="button"></button>
+<script>
+window.waves=(()=>{
+ const colors={Orange:['#ff9d21','#ff5e62','#ffb347'],Purple:['#7b61ff','#b15cff','#ff5ea8'],Blue:['#2f80ed','#56ccf2','#4157d8'],Green:['#22c55e','#14b8a6','#a3e635']};
+ const still=window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches;
+ const s=Object.assign({on:true,paused:still,color:'Orange',speed:1,phase:0},store.get('waves',{}));
+ const box=document.querySelector('.bgfx'),c=document.createElement('canvas'),g=c.getContext('2d'),btn=document.getElementById('waveBtn');
+ box.appendChild(c);
+ let last=0,frame=0;
+ const save=()=>store.set('waves',s);
+ // Drawn at half size: soft shapes look the same and cost much less battery.
+ function draw(){
+  const w=c.width,h=c.height;g.clearRect(0,0,w,h);
+  (colors[s.color]||colors.Orange).forEach((col,i)=>{
+   const base=h*(.62+i*.1),amp=h*(.035-i*.006),k=Math.PI*2/w*(1+i*.35),p=s.phase*(1+i*.4)+i*2;
+   g.beginPath();g.moveTo(0,h);
+   for(let x=0;x<=w+8;x+=8)g.lineTo(x,base+Math.sin(x*k+p)*amp+Math.sin(x*k*2.1-p*.7)*amp*.4);
+   g.lineTo(w,h);g.closePath();g.globalAlpha=.16;g.fillStyle=col;g.fill();
+  });
+ }
+ function tick(now){
+  frame=requestAnimationFrame(tick);
+  if(now-last<40)return;               // about 25 frames a second
+  const step=Math.min(now-last,100)/1000;last=now;
+  if(document.querySelector('.player')||document.body.classList.contains('provider-mode'))return; // video or website on screen
+  s.phase+=step*s.speed;draw();
+ }
+ function apply(){
+  cancelAnimationFrame(frame);
+  c.width=Math.max(1,innerWidth>>1);c.height=Math.max(1,innerHeight>>1);
+  c.style.display=s.on?'':'none';btn.style.display=s.on?'':'none';
+  box.classList.toggle('waves-on',s.on);
+  btn.textContent=s.paused?'\u25B6':'\u275A\u275A';
+  btn.setAttribute('aria-label',s.paused?'Resume background':'Pause background');
+  if(s.on){draw();if(!s.paused&&!document.hidden){last=performance.now();frame=requestAnimationFrame(tick)}}
+ }
+ btn.onclick=()=>{s.paused=!s.paused;save();apply()};
+ addEventListener('resize',apply);
+ document.addEventListener('visibilitychange',()=>{save();apply()});
+ addEventListener('pagehide',save);
+ apply();
+ return{s,colors,set(change){Object.assign(s,change);save();apply()}};
+})();
+</script>
+</body></html>

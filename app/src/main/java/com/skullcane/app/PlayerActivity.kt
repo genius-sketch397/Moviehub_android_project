@@ -2,19 +2,28 @@ package com.skullcane.app
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.app.PictureInPictureParams
+import android.util.Rational
+import androidx.lifecycle.Lifecycle
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.view.GestureDetector
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.webkit.CookieManager
 import android.widget.ImageButton
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AlertDialog
@@ -38,6 +47,7 @@ import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import java.io.File
 import java.util.Locale
@@ -69,6 +79,7 @@ class PlayerActivity : AppCompatActivity() {
     private var subtitleJustAdded = false
 
     private val pickSubtitle = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        pickingFile = false
         if (uri != null) addSubtitle(uri)
     }
 
@@ -77,6 +88,20 @@ class PlayerActivity : AppCompatActivity() {
     private var prepared = false
     private var wasPlaying = true
     private var toastTotal = 0
+
+    // Swipe gestures, zoom and the touch lock.
+    private var locked = false
+    private var pickingFile = false
+    private var zoom = 1f
+    private var multiTouch = false
+    private var swipe = SWIPE_NONE
+    private var swipeStart = 0f
+    private lateinit var btnUnlock: View
+    private lateinit var btnZoom: TextView
+    private val hideUnlock = Runnable { btnUnlock.visibility = View.GONE }
+    private val backWhileLocked = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() = showUnlock()
+    }
     private val hideControls = Runnable { setControlsVisible(false) }
     private val hideToast = Runnable {
         seekToast.visibility = View.GONE
@@ -106,6 +131,12 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 else -> Unit
             }
+        }
+
+        // Keep the screen on while playing (or loading); let it time out when paused or finished.
+        override fun onEvents(player: Player, events: Player.Events) {
+            playerView.keepScreenOn = player.playWhenReady &&
+                (player.playbackState == Player.STATE_BUFFERING || player.playbackState == Player.STATE_READY)
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -144,6 +175,9 @@ class PlayerActivity : AppCompatActivity() {
             finish()
             return
         }
+        // Only one video at a time: a new one replaces the mini-player.
+        current?.get()?.finish()
+        current = java.lang.ref.WeakReference(this)
         setContentView(R.layout.activity_player)
         playerView = findViewById(R.id.video)
         controls = findViewById(R.id.controls)
@@ -186,22 +220,14 @@ class PlayerActivity : AppCompatActivity() {
             }
         })
 
-        // Tap = show/hide controls. Double-tap left/right half = back/forward 10 seconds.
-        val gestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
-            override fun onDown(e: MotionEvent): Boolean = true
-
-            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                setControlsVisible(controls.visibility != View.VISIBLE)
-                return true
-            }
-
-            override fun onDoubleTap(e: MotionEvent): Boolean {
-                if (e.x < playerView.width / 2f) skip(-SKIP_MS) else skip(SKIP_MS)
-                return true
-            }
-        })
-        findViewById<View>(R.id.root).setOnTouchListener { _, ev -> gestures.onTouchEvent(ev) }
-        playerView.setOnTouchListener { _, ev -> gestures.onTouchEvent(ev) }
+        btnUnlock = findViewById(R.id.btnUnlock)
+        btnZoom = findViewById(R.id.btnZoom)
+        btnZoom.setOnClickListener { nextPictureSize(); keepControls() }
+        findViewById<View>(R.id.btnLock).setOnClickListener { setLocked(true) }
+        btnUnlock.setOnClickListener { setLocked(false) }
+        onBackPressedDispatcher.addCallback(this, backWhileLocked)
+        findViewById<View>(R.id.btnMini).setOnClickListener { enterMiniPlayer() }
+        setUpGestures()
 
         buffering.visibility = View.VISIBLE
         val exo = buildPlayer(
@@ -221,6 +247,201 @@ class PlayerActivity : AppCompatActivity() {
         exo.setMediaItem(item)
         exo.playWhenReady = true
         exo.prepare()
+    }
+
+    // ------------------------------------------------------------------ mini-player
+
+    /** A small floating window that keeps playing while the person uses the app or the phone. */
+    private fun enterMiniPlayer() {
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            Toast.makeText(this, R.string.player_no_mini, Toast.LENGTH_SHORT).show()
+            return
+        }
+        setZoom(1f)
+        val entered = try {
+            enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build())
+        } catch (e: IllegalStateException) {
+            false
+        }
+        if (!entered) Toast.makeText(this, R.string.player_no_mini, Toast.LENGTH_SHORT).show()
+    }
+
+    // Pressing Home while a video plays shrinks it instead of stopping it.
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (!pickingFile && player?.isPlaying == true) enterMiniPlayer()
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (isInPictureInPictureMode) {
+            handler.removeCallbacks(hideControls)
+            controls.visibility = View.GONE
+            btnUnlock.visibility = View.GONE
+            seekToast.visibility = View.GONE
+        } else if (lifecycle.currentState == Lifecycle.State.CREATED) {
+            finish() // the mini-player was closed
+        } else {
+            keepControls()
+        }
+    }
+
+    override fun onStop() {
+        player?.let {
+            if (it.playWhenReady) {
+                wasPlaying = true
+                it.pause()
+            }
+        }
+        super.onStop()
+    }
+
+    // ------------------------------------------------------------------ gestures, zoom, lock
+
+    /**
+     * Tap: show/hide controls. Double-tap a side: 10 seconds back/forward. Swipe up/down on the left:
+     * brightness; on the right: volume. Pinch: zoom. While locked, a tap only shows the Unlock button.
+     */
+    private fun setUpGestures() {
+        val gestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean {
+                swipe = SWIPE_NONE
+                return true
+            }
+
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (locked) showUnlock() else setControlsVisible(controls.visibility != View.VISIBLE)
+                return true
+            }
+
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (locked) showUnlock()
+                else if (e.x < playerView.width / 2f) skip(-SKIP_MS) else skip(SKIP_MS)
+                return true
+            }
+
+            override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distanceX: Float, distanceY: Float): Boolean {
+                if (locked || multiTouch || e1 == null) return false
+                val height = playerView.height.toFloat()
+                if (height <= 0f) return false
+                if (swipe == SWIPE_NONE) {
+                    // Leave the top and bottom edges to Android's own swipes.
+                    val edge = e1.y < height * 0.1f || e1.y > height * 0.9f
+                    swipe = if (edge || Math.abs(distanceX) > Math.abs(distanceY)) SWIPE_IGNORE
+                    else if (e1.x < playerView.width / 2f) SWIPE_BRIGHTNESS else SWIPE_VOLUME
+                    if (swipe == SWIPE_BRIGHTNESS) swipeStart = currentBrightness()
+                    if (swipe == SWIPE_VOLUME) swipeStart = currentVolume()
+                }
+                // A swipe over 80% of the screen height covers the whole range.
+                val value = (swipeStart + (e1.y - e2.y) / (height * 0.8f)).coerceIn(0f, 1f)
+                when (swipe) {
+                    SWIPE_BRIGHTNESS -> setBrightness(value)
+                    SWIPE_VOLUME -> setVolume(value)
+                }
+                return true
+            }
+        })
+        val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                setZoom((zoom * detector.scaleFactor).coerceIn(1f, 4f))
+                showLevel(getString(R.string.player_zoom_level, (zoom * 100).toInt()))
+                return true
+            }
+        })
+        pinch.isQuickScaleEnabled = false
+        val touch = View.OnTouchListener { _, ev ->
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN) multiTouch = false
+            if (ev.pointerCount > 1) multiTouch = true
+            if (!locked) pinch.onTouchEvent(ev)
+            gestures.onTouchEvent(ev)
+            true
+        }
+        findViewById<View>(R.id.root).setOnTouchListener(touch)
+        playerView.setOnTouchListener(touch)
+    }
+
+    /** A short message in the middle of the screen (brightness, volume, zoom). */
+    private fun showLevel(text: String) {
+        toastTotal = 0
+        seekToast.text = text
+        seekToast.visibility = View.VISIBLE
+        handler.removeCallbacks(hideToast)
+        handler.postDelayed(hideToast, 700L)
+    }
+
+    private fun currentBrightness(): Float {
+        val own = window.attributes.screenBrightness
+        if (own >= 0f) return own
+        return try {
+            (Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS) / 255f).coerceIn(0f, 1f)
+        } catch (e: Settings.SettingNotFoundException) {
+            0.5f
+        }
+    }
+
+    /** Changes brightness for this screen only; the phone's own setting returns on leaving the player. */
+    private fun setBrightness(value: Float) {
+        val params = window.attributes
+        params.screenBrightness = value.coerceAtLeast(0.01f)
+        window.attributes = params
+        showLevel(getString(R.string.player_brightness_level, (value * 100).toInt()))
+    }
+
+    private fun audio(): AudioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+    private fun currentVolume(): Float {
+        val max = audio().getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        return if (max > 0) audio().getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / max else 0f
+    }
+
+    private fun setVolume(value: Float) {
+        val max = audio().getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        try {
+            audio().setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(value * max), 0)
+        } catch (e: SecurityException) {
+            // Do Not Disturb can forbid volume changes.
+        }
+        showLevel(getString(R.string.player_volume_level, (value * 100).toInt()))
+    }
+
+    private fun setZoom(value: Float) {
+        zoom = value
+        playerView.videoSurfaceView?.let {
+            it.scaleX = value
+            it.scaleY = value
+        }
+    }
+
+    /** Fit (whole picture), Crop (fill the screen, edges cut), Stretch (fill the screen, shape changed). */
+    private fun nextPictureSize() {
+        setZoom(1f)
+        val (mode, label) = when (playerView.resizeMode) {
+            AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM to R.string.player_size_crop
+            AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FILL to R.string.player_size_stretch
+            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT to R.string.player_size_fit
+        }
+        playerView.resizeMode = mode
+        btnZoom.setText(label)
+        showLevel(getString(label))
+    }
+
+    private fun setLocked(on: Boolean) {
+        locked = on
+        backWhileLocked.isEnabled = on
+        if (on) {
+            setControlsVisible(false)
+            showUnlock()
+        } else {
+            handler.removeCallbacks(hideUnlock)
+            btnUnlock.visibility = View.GONE
+            keepControls()
+        }
+    }
+
+    private fun showUnlock() {
+        btnUnlock.visibility = View.VISIBLE
+        handler.removeCallbacks(hideUnlock)
+        handler.postDelayed(hideUnlock, 2500L)
     }
 
     /**
@@ -392,6 +613,7 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 i == labels.size - 1 -> {
                     dialog.dismiss()
+                    pickingFile = true
                     pickSubtitle.launch(arrayOf("*/*"))
                 }
                 else -> {
@@ -538,6 +760,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun keepControls() {
+        if (locked || isInPictureInPictureMode) return
         controls.visibility = View.VISIBLE
         handler.removeCallbacks(hideControls)
         if (player?.isPlaying == true) handler.postDelayed(hideControls, 3500L)
@@ -560,9 +783,11 @@ class PlayerActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         handler.removeCallbacks(ticker)
-        player?.let {
-            wasPlaying = it.playWhenReady
-            it.pause()
+        if (!isInPictureInPictureMode) {
+            player?.let {
+                wasPlaying = it.playWhenReady
+                it.pause()
+            }
         }
     }
 
@@ -586,6 +811,11 @@ class PlayerActivity : AppCompatActivity() {
         private const val EXTRA_HLS = "hls"
         private const val EXTRA_DASH = "dash"
         private const val SKIP_MS = 10_000
+        private var current: java.lang.ref.WeakReference<PlayerActivity>? = null
+        private const val SWIPE_NONE = 0
+        private const val SWIPE_IGNORE = 1
+        private const val SWIPE_BRIGHTNESS = 2
+        private const val SWIPE_VOLUME = 3
 
         fun start(ctx: Context, path: String) {
             ctx.startActivity(Intent(ctx, PlayerActivity::class.java).putExtra(EXTRA_PATH, path))

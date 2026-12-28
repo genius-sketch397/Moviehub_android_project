@@ -54,11 +54,60 @@ class DownloadsActivity : AppCompatActivity() {
             v.findViewById<TextView>(R.id.meta).text =
                 Formatter.formatShortFileSize(this@DownloadsActivity, f.length()) + "  -  " +
                     DateFormat.getDateInstance().format(Date(f.lastModified()))
+            val preview = previewFor(f)
+            v.findViewById<android.widget.ImageView>(R.id.thumb).setImageBitmap(preview?.picture)
+            preview?.length?.takeIf { it.isNotEmpty() }?.let {
+                v.findViewById<TextView>(R.id.meta).append("  -  $it")
+            }
             val on = selected.contains(f.absolutePath)
             v.findViewById<View>(R.id.row).setBackgroundColor(if (on) 0x33FF9D21 else 0x00000000)
             v.findViewById<View>(R.id.check).visibility = if (on) View.VISIBLE else View.GONE
             return v
         }
+    }
+
+    private class Preview(val picture: android.graphics.Bitmap?, val length: String)
+
+    private val previews = HashMap<String, Preview>()
+    private val previewsLoading = HashSet<String>()
+    private val previewWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    /** The video's picture and length. Read once in the background; the row updates when it is ready. */
+    private fun previewFor(f: File): Preview? {
+        val key = f.absolutePath + ":" + f.lastModified() + ":" + f.length()
+        previews[key]?.let { return it }
+        if (previewsLoading.add(key)) {
+            previewWorker.execute {
+                var picture: android.graphics.Bitmap? = null
+                var length = ""
+                val reader = android.media.MediaMetadataRetriever()
+                try {
+                    reader.setDataSource(f.absolutePath)
+                    val ms = reader.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+                        ?.toLongOrNull() ?: 0L
+                    if (ms > 0) length = android.text.format.DateUtils.formatElapsedTime(ms / 1000)
+                    reader.getFrameAtTime(ms * 100)?.let { frame ->
+                        // A tenth of the way in; kept small to save memory.
+                        val height = (frame.height * 240 / frame.width).coerceAtLeast(1)
+                        picture = android.graphics.Bitmap.createScaledBitmap(frame, 240, height, true)
+                    }
+                } catch (e: Exception) {
+                    // not a video, or a format the phone cannot read
+                } finally {
+                    reader.release()
+                }
+                runOnUiThread {
+                    previews[key] = Preview(picture, length)
+                    adapter.notifyDataSetChanged()
+                }
+            }
+        }
+        return null
+    }
+
+    override fun onDestroy() {
+        previewWorker.shutdownNow()
+        super.onDestroy()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

@@ -87,16 +87,17 @@ class HlsService : Service() {
             referer: String?,
             ua: String?,
             name: String,
-            maxHeight: Int = Int.MAX_VALUE
+            maxHeight: Int = Int.MAX_VALUE,
+            extra: Map<String, String> = emptyMap()
         ) {
             val app = ctx.applicationContext
             val id = java.util.UUID.randomUUID().toString()
-            DownloadCenter.submit(app, streamJob(app, id, url, referer, ua, name, maxHeight))
+            DownloadCenter.submit(app, streamJob(app, id, url, referer, ua, name, maxHeight, extra))
         }
 
         /** A stream download that was stopped earlier; it appears as paused until resumed. */
         fun jobFor(app: Context, s: HlsResume.State): Job =
-            streamJob(app, s.id, s.playlistUrl, s.referer, s.ua, s.name, s.maxHeight)
+            streamJob(app, s.id, s.playlistUrl, s.referer, s.ua, s.name, s.maxHeight, s.extra)
 
         private fun streamJob(
             app: Context,
@@ -105,14 +106,15 @@ class HlsService : Service() {
             referer: String?,
             ua: String?,
             name: String,
-            maxHeight: Int
+            maxHeight: Int,
+            extra: Map<String, String>
         ): Job = Job(
             id = id,
             name = name,
             isStream = true,
             runner = { job ->
                 try {
-                    val file = Hls.download(app, url, referer, ua, name, maxHeight, id, job) { _, _ -> }
+                    val file = Hls.download(app, url, referer, ua, name, maxHeight, id, job, extra) { _, _ -> }
                     app.getString(R.string.hls_done, file.name) + job.note
                 } catch (e: Hls.Paused) {
                     throw e

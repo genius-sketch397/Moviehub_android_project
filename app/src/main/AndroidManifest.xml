@@ -39,6 +39,7 @@
 
         <activity
             android:name=".PlayerActivity"
+            android:supportsPictureInPicture="true"
             android:exported="false"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden"
             android:screenOrientation="sensorLandscape" />

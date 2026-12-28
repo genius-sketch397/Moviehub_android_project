@@ -74,6 +74,21 @@
                 android:textStyle="bold" />
 
             <TextView
+                android:id="@+id/btnMini"
+                style="@style/PlayerTopButton"
+                android:text="@string/player_mini" />
+
+            <TextView
+                android:id="@+id/btnLock"
+                style="@style/PlayerTopButton"
+                android:text="@string/player_lock" />
+
+            <TextView
+                android:id="@+id/btnZoom"
+                style="@style/PlayerTopButton"
+                android:text="@string/player_size_fit" />
+
+            <TextView
                 android:id="@+id/btnSpeed"
                 style="@style/PlayerTopButton"
                 android:contentDescription="@string/player_speed"
@@ -192,4 +207,17 @@
                 android:textSize="13sp" />
         </LinearLayout>
     </LinearLayout>
+
+    <TextView
+        android:id="@+id/btnUnlock"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center_vertical|start"
+        android:layout_marginStart="24dp"
+        android:background="#99000000"
+        android:padding="16dp"
+        android:text="@string/player_unlock"
+        android:textColor="#FFFFFF"
+        android:textSize="16sp"
+        android:visibility="gone" />
 </FrameLayout>

@@ -68,8 +68,86 @@ object Hls {
         val raw: Boolean = false
     )
 
-    internal class Session(val ua: String?, val referer: String?, val job: Job) {
+    /**
+     * Everything one download needs to talk to the server. When the server refuses a request (401/403) the
+     * session tries other ways of asking ([adapt]) and keeps the first that works, for all later requests.
+     */
+    internal class Session(ua: String?, referer: String?, val job: Job, extra: Map<String, String> = emptyMap()) {
+        @Volatile var ua: String? = ua
+        @Volatile var referer: String? = referer
+        @Volatile var extra: Map<String, String> = extra
+
+        /** The stream's first playlist address: some sites want its query (token) on every other address too. */
+        @Volatile var playlistUrl: String = ""
+
+        /** A query string found necessary on every address of this stream. */
+        @Volatile var inheritQuery: String? = null
         val keys = ConcurrentHashMap<String, ByteArray>()
+        private var rounds = 0
+
+        fun fixUrl(u: String): String {
+            val q = inheritQuery ?: return u
+            return if (u.contains('?')) u else "$u?$q"
+        }
+
+        private class Try(val url: String, val ua: String?, val referer: String?, val extra: Map<String, String>, val range: String?, val inherit: String?)
+
+        private fun withoutKeys(m: Map<String, String>, vararg names: String): Map<String, String> =
+            m.filterKeys { k -> names.none { it.equals(k, ignoreCase = true) } }
+
+        private fun tries(url: String): List<Try> {
+            val out = ArrayList<Try>()
+            val pq = try { URL(playlistUrl).query } catch (e: Exception) { null }
+            val own = try { URL(url).let { it.protocol + "://" + it.host + "/" } } catch (e: Exception) { null }
+            if (pq != null && !url.contains('?')) out.add(Try("$url?$pq", ua, referer, extra, null, pq))
+            if (own != null) out.add(Try(url, ua, own, withoutKeys(extra, "Referer", "Origin"), null, null))
+            out.add(Try(url, ua, null, withoutKeys(extra, "Referer", "Origin"), null, null))
+            for (agent in listOf("VLC/3.0.20 LibVLC/3.0.20", "Lavf/60.16.100", "ExoPlayerLib/1.4.1",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")) {
+                out.add(Try(url, agent, referer, withoutKeys(extra, "User-Agent"), null, null))
+            }
+            if (extra.isNotEmpty()) out.add(Try(url, ua, referer, emptyMap(), null, null))
+            out.add(Try(url, ua, referer, extra, "bytes=0-", null))
+            return out
+        }
+
+        private fun accepted(url: String, ua: String?, referer: String?, extra: Map<String, String>, range: String?): Boolean =
+            try {
+                val c = open(url, ua, referer, range, extra)
+                try {
+                    val type = c.contentType ?: ""
+                    c.inputStream.use { it.read() }
+                    !type.startsWith("text/html")
+                } finally {
+                    c.disconnect()
+                }
+            } catch (e: Exception) {
+                false
+            }
+
+        /**
+         * [url] was refused. Tries the same request with other headers, one at a time, and keeps the first
+         * combination the server accepts. Returns true when the caller should simply ask again.
+         */
+        @Synchronized
+        fun adapt(url: String): Boolean {
+            if (accepted(fixUrl(url), ua, referer, extra, null)) return true // another thread already fixed it
+            if (rounds >= 3) return false
+            rounds++
+            for (t in tries(url)) {
+                if (job.cancel || job.pause) return false
+                Thread.sleep(700)
+                if (accepted(t.url, t.ua, t.referer, t.extra, t.range)) {
+                    ua = t.ua
+                    referer = t.referer
+                    extra = t.extra
+                    if (t.inherit != null) inheritQuery = t.inherit
+                    LabLog.add("Access fixed after a refusal (query=" + (t.inherit != null) + ", referer=" + (t.referer ?: "none") + ")")
+                    return true
+                }
+            }
+            return false
+        }
     }
 
     private const val MAX_PLAYLIST = 8 * 1024 * 1024
@@ -97,9 +175,9 @@ object Hls {
     // ---------------------------------------------------------------- probing
 
     /** Reads a playlist and reports what it is. Returns null if it cannot be read or is not HLS. */
-    fun probe(playlistUrl: String, referer: String?, ua: String?): StreamInfo? {
+    fun probe(playlistUrl: String, referer: String?, ua: String?, extra: Map<String, String> = emptyMap()): StreamInfo? {
         return try {
-            val text = clean(fetchText(playlistUrl, ua, referer))
+            val text = clean(fetchText(playlistUrl, ua, referer, extra))
             if (!text.startsWith("#EXTM3U")) return null
             if (text.contains("#EXT-X-STREAM-INF")) {
                 val m = parseMaster(text, playlistUrl)
@@ -138,10 +216,11 @@ object Hls {
         maxHeight: Int,
         resumeId: String?,
         job: Job,
+        extra: Map<String, String>,
         onProgress: (Int, Int) -> Unit
     ): File {
         try {
-            val result = downloadInner(ctx, playlistUrl, referer, ua, baseName, maxHeight, resumeId, job, onProgress)
+            val result = downloadInner(ctx, playlistUrl, referer, ua, baseName, maxHeight, resumeId, job, extra, onProgress)
             if (resumeId != null) HlsResume.delete(ctx, resumeId)
             return result
         } catch (e: HttpException) {
@@ -150,6 +229,18 @@ object Hls {
                     "The site refused access (HTTP ${e.code}). The link may have expired: " +
                         "reload the page, play the video and try again."
                 )
+            }
+            throw e
+        }
+    }
+
+    /** Reads a playlist; if the server refuses, the session tries other ways of asking and the read is repeated. */
+    private fun fetchPlaylistText(url: String, session: Session): String {
+        try {
+            return clean(fetchText(session.fixUrl(url), session.ua, session.referer, session.extra))
+        } catch (e: HttpException) {
+            if ((e.code == 401 || e.code == 403) && session.adapt(url)) {
+                return clean(fetchText(session.fixUrl(url), session.ua, session.referer, session.extra))
             }
             throw e
         }
@@ -164,13 +255,15 @@ object Hls {
         maxHeight: Int,
         resumeId: String?,
         job: Job,
+        extra: Map<String, String>,
         onProgress: (Int, Int) -> Unit
     ): File {
-        val session = Session(ua, referer, job)
+        val session = Session(ua, referer, job, extra)
+        session.playlistUrl = playlistUrl
         var url = playlistUrl
         job.phase = "Reading playlist"
         job.beat()
-        var text = clean(fetchText(url, ua, referer))
+        var text = fetchPlaylistText(url, session)
         if (!text.startsWith("#EXTM3U")) {
             if (Dash.isManifest(text)) {
                 return Dash.download(ctx, url, text, referer, ua, baseName, maxHeight, resumeId, session)
@@ -184,7 +277,7 @@ object Hls {
             if (master.variants.isEmpty()) throw Unsupported("No video found in this playlist.")
             val allowed = master.variants.filter { maxHeight == Int.MAX_VALUE || it.height == 0 || it.height <= maxHeight }
             val candidates = if (allowed.isEmpty()) listOf(master.variants.minByOrNull { it.height }!!) else allowed
-            val best = candidates.maxWithOrNull(compareBy<Variant>({ it.height }, { it.bandwidth }))!!
+            val best = candidates.maxWithOrNull(compareBy<Variant>({ it.height }, { Prefs.codecScore(it.codecs) }, { it.bandwidth }))!!
             url = best.url
             var renditions = best.audioGroup?.let { master.audio[it] }
             if (renditions.isNullOrEmpty() && best.hasAudioCodec != true) {
@@ -192,7 +285,7 @@ object Hls {
                 renditions = master.audio.values.firstOrNull { it.isNotEmpty() }
             }
             audioUrl = (renditions?.firstOrNull { it.isDefault } ?: renditions?.firstOrNull())?.url
-            text = clean(fetchText(url, ua, referer))
+            text = fetchPlaylistText(url, session)
             if (!text.startsWith("#EXTM3U")) throw Unsupported("This is not a valid playlist.")
         }
 
@@ -203,7 +296,7 @@ object Hls {
         var audio: Media? = null
         if (audioUrl != null && audioUrl != url) {
             try {
-                val a = parseMedia(clean(fetchText(audioUrl, ua, referer)), audioUrl)
+                val a = parseMedia(fetchPlaylistText(audioUrl, session), audioUrl)
                 if (a.ended && a.segs.isNotEmpty()) audio = a
             } catch (e: Unsupported) {
                 throw e
@@ -250,7 +343,7 @@ object Hls {
             firstName = freshName(dir, safeBase + (if (fmp4) ".mp4" else ".ts"))
         }
         val state: HlsResume.State? = if (resumeId != null) {
-            (loaded ?: HlsResume.State(resumeId, playlistUrl, referer, ua, baseName, maxHeight)).also {
+            (loaded ?: HlsResume.State(resumeId, playlistUrl, referer, ua, baseName, maxHeight, extra)).also {
                 it.firstName = firstName
                 it.fmp4 = fmp4
                 it.total = totalSegs
@@ -318,9 +411,7 @@ object Hls {
         if (audio != null) {
             // Merge into a temporary file first: "joined" may already carry the final name.
             val mp4 = File(dir, "$firstName.muxed.part")
-            if (mux(listOf(joined, audioPart), mp4, requireAudioFromLast = true, expectedSec = video.duration) &&
-                looksComplete(mp4, joined)
-            ) {
+            if (Merger.mergeAv(joined, audioPart, mp4, video.duration, fmp4, job)) {
                 joined.delete()
                 audioPart.delete()
                 val finalMp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
@@ -341,10 +432,7 @@ object Hls {
             srcAudio = tsHasAudio(joined)
             val mp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
             // Only accept the mp4 if it kept the sound the .ts really contains.
-            if (mux(listOf(joined), mp4, expectedSec = video.duration) &&
-                looksComplete(mp4, joined) &&
-                (!srcAudio || hasAudio(mp4))
-            ) {
+            if (Merger.convertOne(joined, mp4, video.duration, srcAudio, job)) {
                 joined.delete()
                 return mp4
             }
@@ -511,7 +599,7 @@ object Hls {
         }
         java.io.FileOutputStream(dest, resuming).buffered(256 * 1024).use { out ->
             if (!resuming && media.initUrl != null) {
-                val b = fetchRange(media.initUrl, media.initRange, session.ua, session.referer)
+                val b = fetchRange(session.fixUrl(media.initUrl), media.initRange, session.ua, session.referer, session.extra)
                 out.write(b)
                 job.bytes += b.size
             }
@@ -769,10 +857,25 @@ object Hls {
 
     // ---------------------------------------------------------------- network
 
-    internal fun open(startUrl: String, ua: String?, referer: String?, range: String?): HttpURLConnection {
+    private val SKIP_HEADERS = setOf(
+        "range", "host", "content-length", "connection", "accept-encoding", "cookie", "if-none-match",
+        "if-modified-since", "if-range", "transfer-encoding", "expect",
+        "access-control-request-method", "access-control-request-headers"
+    )
+
+    private fun siteOf(host: String): String = host.split('.').takeLast(2).joinToString(".")
+
+    internal fun open(
+        startUrl: String,
+        ua: String?,
+        referer: String?,
+        range: String?,
+        extra: Map<String, String> = emptyMap()
+    ): HttpURLConnection {
         var current = startUrl
         var redirects = 0
         val origin = originOf(referer)
+        val startSite = siteOf(try { URL(startUrl).host } catch (e: Exception) { "" })
         while (true) {
             val c = URL(current).openConnection() as HttpURLConnection
             c.instanceFollowRedirects = false
@@ -783,9 +886,30 @@ object Hls {
             c.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
             if (!referer.isNullOrBlank()) c.setRequestProperty("Referer", referer)
             if (origin != null) c.setRequestProperty("Origin", origin)
+            // Headers a real browser sent for this video (for example a custom token): only to the same site.
+            if (extra.isNotEmpty() && siteOf(try { URL(current).host } catch (e: Exception) { "" }) == startSite) {
+                for ((k, v) in extra) {
+                    if (k.lowercase() in SKIP_HEADERS) continue
+                    try {
+                        c.setRequestProperty(k, v)
+                    } catch (e: Exception) {
+                        // a header the platform refuses to send
+                    }
+                }
+            }
             if (range != null) c.setRequestProperty("Range", range)
             CookieManager.getInstance().getCookie(current)?.let { c.setRequestProperty("Cookie", it) }
             val code = c.responseCode
+            // Remember cookies the server sets (like a browser does): later requests often need them.
+            try {
+                c.headerFields?.entries?.forEach { e ->
+                    if (e.key?.equals("Set-Cookie", ignoreCase = true) == true) {
+                        e.value.forEach { CookieManager.getInstance().setCookie(current, it) }
+                    }
+                }
+            } catch (e: Exception) {
+                // cookies are a bonus
+            }
             if (code in 300..399 && redirects < 8) {
                 val loc = c.getHeaderField("Location")
                 c.disconnect()
@@ -813,8 +937,8 @@ object Hls {
         }
     }
 
-    private fun fetchBytes(url: String, ua: String?, referer: String?): ByteArray {
-        val c = open(url, ua, referer, null)
+    private fun fetchBytes(url: String, ua: String?, referer: String?, extra: Map<String, String> = emptyMap()): ByteArray {
+        val c = open(url, ua, referer, null, extra)
         try {
             val out = ByteArrayOutputStream()
             c.inputStream.use { it.copyTo(out, 65536) }
@@ -825,11 +949,17 @@ object Hls {
     }
 
     /** range = [start, length]. Works whether or not the server honours the Range header. */
-    private fun fetchRange(url: String, range: LongArray?, ua: String?, referer: String?): ByteArray {
-        if (range == null) return fetchBytes(url, ua, referer)
+    private fun fetchRange(
+        url: String,
+        range: LongArray?,
+        ua: String?,
+        referer: String?,
+        extra: Map<String, String> = emptyMap()
+    ): ByteArray {
+        if (range == null) return fetchBytes(url, ua, referer, extra)
         val start = range[0]
         val len = range[1]
-        val c = open(url, ua, referer, "bytes=" + start + "-" + (start + len - 1))
+        val c = open(url, ua, referer, "bytes=" + start + "-" + (start + len - 1), extra)
         try {
             val partial = c.responseCode == 206
             val out = ByteArrayOutputStream()
@@ -847,12 +977,18 @@ object Hls {
     private fun fetchWithRetry(url: String, range: LongArray?, session: Session): ByteArray {
         val job = session.job
         var lastError: IOException? = null
+        var triedAdapt = false
         for (attempt in 1..4) {
             if (job.cancel) throw Unsupported("Cancelled.", false)
             if (job.pause) throw Paused()
             try {
-                return fetchRange(url, range, session.ua, session.referer)
+                return fetchRange(session.fixUrl(url), range, session.ua, session.referer, session.extra)
             } catch (e: HttpException) {
+                // A refusal may only mean we asked the wrong way: try other headers once, then ask again.
+                if ((e.code == 401 || e.code == 403) && !triedAdapt) {
+                    triedAdapt = true
+                    if (session.adapt(url)) continue
+                }
                 // 4xx answers will not change by asking again (except "slow down" ones).
                 if (e.code in 400..499 && e.code != 408 && e.code != 429) throw e
                 lastError = e
@@ -864,8 +1000,8 @@ object Hls {
         throw lastError ?: IOException("download failed")
     }
 
-    internal fun fetchText(url: String, ua: String?, referer: String?): String {
-        val bytes = fetchBytes(url, ua, referer)
+    internal fun fetchText(url: String, ua: String?, referer: String?, extra: Map<String, String> = emptyMap()): String {
+        val bytes = fetchBytes(url, ua, referer, extra)
         if (bytes.size > MAX_PLAYLIST) throw IOException("playlist too large")
         return String(bytes, Charsets.UTF_8)
     }

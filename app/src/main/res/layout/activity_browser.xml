@@ -47,14 +47,6 @@
                 android:contentDescription="@string/shield_is_on"
                 android:src="@drawable/ic_shield_on" />
 
-            <ImageButton
-                android:id="@+id/btnMore"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
-                android:background="?attr/selectableItemBackgroundBorderless"
-                android:contentDescription="@string/more"
-                android:src="@drawable/ic_more"
-                android:tint="@color/text" />
         </LinearLayout>
 
         <ProgressBar
@@ -66,11 +58,24 @@
             android:progressTint="@color/accent"
             android:visibility="gone" />
 
-        <WebView
-            android:id="@+id/web"
-            android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1" />
+        <FrameLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
+            <WebView android:id="@+id/web" android:layout_width="match_parent" android:layout_height="match_parent" />
+            <ScrollView android:id="@+id/homePage" android:layout_width="match_parent" android:layout_height="match_parent" android:background="@color/bg" android:visibility="gone">
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="16dp">
+                    <TextView android:id="@+id/homeSearch" android:layout_width="match_parent" android:layout_height="52dp" android:background="@color/bar" android:gravity="center_vertical" android:paddingStart="16dp" android:paddingEnd="16dp" android:text="@string/address_hint" android:textColor="@color/text" android:textSize="17sp" />
+                    <TextView android:id="@+id/homeStats" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="16dp" android:background="@color/bar" android:gravity="center" android:padding="18dp" android:textColor="@color/accent" android:textSize="18sp" android:textStyle="bold" />
+                    <LinearLayout android:id="@+id/homeTiles" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="16dp" android:orientation="vertical" />
+                </LinearLayout>
+            </ScrollView>
+        </FrameLayout>
+
+        <LinearLayout android:layout_width="match_parent" android:layout_height="56dp" android:background="@color/bar" android:orientation="horizontal">
+            <ImageButton android:id="@+id/btnHome" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:background="?attr/selectableItemBackgroundBorderless" android:contentDescription="@string/home" android:src="@drawable/ic_home" android:tint="@color/text" />
+            <ImageButton android:id="@+id/btnMarks" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:background="?attr/selectableItemBackgroundBorderless" android:contentDescription="@string/menu_bookmarks" android:src="@drawable/ic_bookmark" android:tint="@color/text" />
+            <ImageButton android:id="@+id/btnSearch" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:background="?attr/selectableItemBackgroundBorderless" android:contentDescription="@string/address_go" android:src="@drawable/ic_search" android:tint="@color/text" />
+            <TextView android:id="@+id/btnTabs" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:background="?attr/selectableItemBackgroundBorderless" android:contentDescription="@string/tabs_title" android:gravity="center" android:textColor="@color/text" android:textSize="16sp" android:textStyle="bold" />
+            <ImageButton android:id="@+id/btnMore" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1" android:background="?attr/selectableItemBackgroundBorderless" android:contentDescription="@string/more" android:src="@drawable/ic_more" android:tint="@color/text" />
+        </LinearLayout>
     </LinearLayout>
 
     <TextView
@@ -78,7 +83,8 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|end"
-        android:layout_margin="18dp"
+        android:layout_marginEnd="18dp"
+        android:layout_marginBottom="74dp"
         android:background="@drawable/bg_fab"
         android:elevation="6dp"
         android:paddingStart="18dp"

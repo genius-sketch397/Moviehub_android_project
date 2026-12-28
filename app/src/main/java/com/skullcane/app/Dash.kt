@@ -74,9 +74,9 @@ object Dash {
     // ---------------------------------------------------------------- probing
 
     /** Reads a manifest for the browser's list. Returns null if it cannot be read or is not DASH. */
-    fun probe(url: String, referer: String?, ua: String?): Hls.StreamInfo? {
+    fun probe(url: String, referer: String?, ua: String?, extra: Map<String, String> = emptyMap()): Hls.StreamInfo? {
         return try {
-            val text = Hls.clean(Hls.fetchText(url, ua, referer))
+            val text = Hls.clean(Hls.fetchText(url, ua, referer, extra))
             if (!isManifest(text)) return null
             val p = parse(text, url)
             val videos = p.reps.filter { it.kind == 0 }
@@ -172,7 +172,7 @@ object Dash {
             firstName = Hls.freshName(dir, "$safeBase.video$vExt")
         }
         val state: HlsResume.State? = if (resumeId != null) {
-            (loaded ?: HlsResume.State(resumeId, manifestUrl, referer, ua, baseName, maxHeight)).also {
+            (loaded ?: HlsResume.State(resumeId, manifestUrl, referer, ua, baseName, maxHeight, session.extra)).also {
                 it.firstName = firstName
                 it.fmp4 = true
                 it.total = totalSegs
@@ -243,9 +243,7 @@ object Dash {
 
         if (aMedia != null) {
             val mp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
-            if (Hls.mux(listOf(joined, audioPart), mp4, requireAudioFromLast = true, expectedSec = expected) &&
-                Hls.looksComplete(mp4, joined)
-            ) {
+            if (Merger.mergeAv(joined, audioPart, mp4, expected, vExt == ".mp4", job)) {
                 joined.delete()
                 audioPart.delete()
                 return mp4
@@ -267,10 +265,7 @@ object Dash {
             job.beat()
             val mp4 = File(dir, Downloads.uniqueName(dir, "$safeBase.mp4"))
             val srcAudio = Hls.hasAudio(joined)
-            if (Hls.mux(listOf(joined), mp4, expectedSec = expected) &&
-                Hls.looksComplete(mp4, joined) &&
-                (!srcAudio || Hls.hasAudio(mp4))
-            ) {
+            if (Merger.convertOne(joined, mp4, expected, srcAudio, job)) {
                 joined.delete()
                 return mp4
             }
@@ -306,7 +301,7 @@ object Dash {
         val allowed = videos.filter { maxHeight == Int.MAX_VALUE || it.height == 0 || it.height <= maxHeight }
         val candidates = allowed.ifEmpty { listOf(videos.minByOrNull { it.height }!!) }
         return candidates.maxWithOrNull(
-            compareBy<Rep>({ it.height }, { codecRank(it.codecs) }, { it.bandwidth })
+            compareBy<Rep>({ it.height }, { Prefs.codecScore(it.codecs) }, { it.bandwidth })
         )
     }
 
@@ -423,7 +418,7 @@ object Dash {
         if (url == p.manifestUrl) throw Hls.Unsupported("No downloadable parts found in this stream.")
         var size = -1L
         var ranged = false
-        val c = Hls.open(url, session.ua, session.referer, "bytes=0-0")
+        val c = Hls.open(session.fixUrl(url), session.ua, session.referer, "bytes=0-0", session.extra)
         try {
             if (c.responseCode == 206) {
                 ranged = true

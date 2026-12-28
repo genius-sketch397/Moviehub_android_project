@@ -31,7 +31,8 @@ object FileResume {
         val firstName: String,
         val total: Long,
         val blockSize: Long,
-        val done: List<Int>
+        val done: List<Int>,
+        val extra: Map<String, String> = emptyMap()
     ) {
         var updated: Long = System.currentTimeMillis()
 
@@ -65,6 +66,7 @@ object FileResume {
             .put("total", s.total)
             .put("blockSize", s.blockSize)
             .put("done", arr)
+            .put("extra", JSONObject(s.extra))
             .put("updated", s.updated)
         val target = file(ctx, s.id)
         val tmp = File(target.parentFile, target.name + ".tmp")
@@ -94,7 +96,12 @@ object FileResume {
                 firstName = o.getString("firstName"),
                 total = o.getLong("total"),
                 blockSize = o.getLong("blockSize"),
-                done = done
+                done = done,
+                extra = o.optJSONObject("extra")?.let { e ->
+                    val m = HashMap<String, String>()
+                    for (k in e.keys()) m[k] = e.optString(k)
+                    m
+                } ?: emptyMap()
             ).also { it.updated = o.optLong("updated", 0L) }
         } catch (e: Exception) {
             null
@@ -156,20 +163,20 @@ object FileDownloader {
     private class Probe(val finalUrl: String, val total: Long, val ranged: Boolean)
 
     /** A new download. */
-    fun create(app: Context, url: String, referer: String?, ua: String?, name: String): Job =
-        build(app, UUID.randomUUID().toString(), url, referer, ua, name)
+    fun create(app: Context, url: String, referer: String?, ua: String?, name: String, extra: Map<String, String> = emptyMap()): Job =
+        build(app, UUID.randomUUID().toString(), url, referer, ua, name, extra)
 
     /** A download that was stopped earlier (shown as paused until the person resumes it). */
-    fun jobFor(app: Context, s: FileResume.State): Job = build(app, s.id, s.url, s.referer, s.ua, s.name)
+    fun jobFor(app: Context, s: FileResume.State): Job = build(app, s.id, s.url, s.referer, s.ua, s.name, s.extra)
 
-    private fun build(app: Context, id: String, url: String, referer: String?, ua: String?, name: String): Job =
+    private fun build(app: Context, id: String, url: String, referer: String?, ua: String?, name: String, extra: Map<String, String>): Job =
         Job(
             id = id,
             name = name,
             isStream = false,
             runner = { job ->
                 try {
-                    run(app, job, id, url, referer, ua, name)
+                    run(app, job, id, url, referer, ua, name, extra)
                 } catch (e: Hls.Paused) {
                     throw e
                 } catch (e: Throwable) {
@@ -184,9 +191,9 @@ object FileDownloader {
 
     // ---------------------------------------------------------------- probing
 
-    private fun probe(url: String, ua: String?, referer: String?): Probe {
+    private fun probe(url: String, ua: String?, referer: String?, extra: Map<String, String>): Probe {
         try {
-            val c = Hls.open(url, ua, referer, "bytes=0-0")
+            val c = Hls.open(url, ua, referer, "bytes=0-0", extra)
             try {
                 val finalUrl = c.url.toString()
                 if (c.responseCode == 206) {
@@ -199,7 +206,7 @@ object FileDownloader {
             }
         } catch (e: Hls.HttpException) {
             // Some servers refuse a Range request outright: ask for the plain file instead.
-            val c = Hls.open(url, ua, referer, null)
+            val c = Hls.open(url, ua, referer, null, extra)
             try {
                 return Probe(c.url.toString(), c.contentLengthLong, false)
             } finally {
@@ -210,11 +217,11 @@ object FileDownloader {
 
     // ---------------------------------------------------------------- the download
 
-    private fun run(app: Context, job: Job, id: String, url: String, referer: String?, ua: String?, name: String): String {
+    private fun run(app: Context, job: Job, id: String, url: String, referer: String?, ua: String?, name: String, extra: Map<String, String>): String {
         val dir = Downloads.dir(app)
         job.phase = "Connecting"
         job.beat()
-        val info = probe(url, ua, referer)
+        val info = probe(url, ua, referer, extra)
         if (job.cancel) throw Hls.Unsupported("Cancelled.", false)
         if (job.pause) throw Hls.Paused()
 
@@ -229,13 +236,13 @@ object FileDownloader {
 
         if (!info.ranged || info.total <= 0) {
             FileResume.delete(app, id)
-            return single(app, job, info, referer, ua, dir, firstName)
+            return single(app, job, info, referer, ua, extra, dir, firstName)
         }
-        return ranged(app, job, id, url, referer, ua, name, info, if (usable) saved else null, dir, firstName)
+        return ranged(app, job, id, url, referer, ua, extra, name, info, if (usable) saved else null, dir, firstName)
     }
 
     /** One ordinary connection. Used when the server cannot send parts of the file. */
-    private fun single(app: Context, job: Job, info: Probe, referer: String?, ua: String?, dir: File, firstName: String): String {
+    private fun single(app: Context, job: Job, info: Probe, referer: String?, ua: String?, extra: Map<String, String>, dir: File, firstName: String): String {
         job.canPause = false
         job.connections = 1
         job.phase = "Downloading"
@@ -243,7 +250,7 @@ object FileDownloader {
         val part = File(dir, "$firstName.part")
         var finished = false
         try {
-            val c = Hls.open(info.finalUrl, ua, referer, null)
+            val c = Hls.open(info.finalUrl, ua, referer, null, extra)
             try {
                 c.inputStream.use { input ->
                     part.outputStream().buffered(128 * 1024).use { out ->
@@ -280,6 +287,7 @@ object FileDownloader {
         url: String,
         referer: String?,
         ua: String?,
+        extra: Map<String, String>,
         name: String,
         info: Probe,
         saved: FileResume.State?,
@@ -317,7 +325,7 @@ object FileDownloader {
                     i = done.nextSetBit(i + 1)
                 }
             }
-            return FileResume.State(id, url, referer, ua, name, firstName, total, blockSize, list)
+            return FileResume.State(id, url, referer, ua, name, firstName, total, blockSize, list, extra)
         }
 
         job.phase = "Downloading"
@@ -331,7 +339,7 @@ object FileDownloader {
             RandomAccessFile(partFile, "rw").use { raf ->
                 if (raf.length() != total) raf.setLength(total)
                 val channel = raf.channel
-                download(job, channel, info, url, referer, ua, total, blockSize, blocks, done, ::doneBytes) {
+                download(job, channel, info, url, referer, ua, extra, total, blockSize, blocks, done, ::doneBytes) {
                     FileResume.save(app, snapshot())
                 }
             }
@@ -355,6 +363,7 @@ object FileDownloader {
         url: String,
         referer: String?,
         ua: String?,
+        extra: Map<String, String>,
         total: Long,
         blockSize: Long,
         blocks: Int,
@@ -388,7 +397,7 @@ object FileDownloader {
 
         fun refreshTarget() {
             try {
-                target.set(probe(url, ua, referer).finalUrl)
+                target.set(probe(url, ua, referer, extra).finalUrl)
             } catch (e: Exception) {
                 // keep the old address
             }
@@ -404,7 +413,7 @@ object FileDownloader {
                 val before = pos
                 var c: HttpURLConnection? = null
                 try {
-                    c = Hls.open(target.get(), ua, referer, "bytes=$pos-$end")
+                    c = Hls.open(target.get(), ua, referer, "bytes=$pos-$end", extra)
                     open.add(c)
                     if (c.responseCode != 206) throw IOException("The server stopped supporting partial downloads.")
                     c.inputStream.use { input ->
